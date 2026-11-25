@@ -198,7 +198,6 @@ import {
   modelCost,
   modelNameKey,
   modelPrice,
-  maxPoolTopK,
   poolCut,
   poolShapeText,
   rankPoolOrders,
@@ -1177,13 +1176,16 @@ async function loadGoLimits(warn?: WarningSink): Promise<void> {
 // Model benchmarks (the strong axis)
 // ---------------------------------------------------------------------------
 
-// Benchmark scores are not in index.json: each model's own page
-// (`/data/<lab>/<slug>.json`) carries a `benchmarks` array. The pool window is
-// at most `topK` models, so this fetches one small body per window model, once
-// a day, and snapshots the result. The prompt path fires it off unawaited; a
-// failed fetch keeps the previous snapshot and never blocks routing, and
-// `strengthScores` falls back to output-price percentiles only when no model
-// in the window has a usable benchmark.
+// Benchmark scores are not in index.json: the model catalog behind
+// opencode.ai/data's compare pages (`models.opencode.ai/catalog.json`) carries
+// a `benchmarks` array per model, covering the whole field a benchmark group
+// needs - the strong axis scores each window model as its percentile within
+// every catalog model reporting the same benchmark (`strengthDetails`). One
+// fetch for the entire catalog, once a day, snapshotted; the prompt path fires
+// it off unawaited, a failed fetch keeps the previous snapshot and never
+// blocks routing, and `strengthScores` falls back to output-price percentiles
+// only when no model in the window has a usable benchmark.
+const BENCHMARK_URL = "https://models.opencode.ai/catalog.json"
 const BENCHMARK_SNAPSHOT_KEY = "jev-benchmarks"
 const BENCHMARK_TTL = 24 * 60 * 60_000
 let BENCHMARK_SCORES = new Map<string, BenchmarkScore[]>()
@@ -1200,7 +1202,7 @@ function benchmarkSnapshot(value: unknown): Map<string, BenchmarkScore[]> | unde
   return Object.keys(scores).length > 0 ? aliasIndex(scores) : undefined
 }
 
-async function loadBenchmarks(ctx: any, topK: number = DEFAULT_POOL.topK): Promise<void> {
+async function loadBenchmarks(ctx: any): Promise<void> {
   if (BENCHMARK_AT > 0 && Date.now() - BENCHMARK_AT < BENCHMARK_TTL) return
   if (BENCHMARK_INFLIGHT) return BENCHMARK_INFLIGHT
   BENCHMARK_INFLIGHT = (async () => {
@@ -1220,26 +1222,32 @@ async function loadBenchmarks(ctx: any, topK: number = DEFAULT_POOL.topK): Promi
       }
     }
     try {
-      await loadLeaderboard(ctx)
-      const entries = [...LEADERBOARD_PAGES.entries()].slice(0, topK)
-      if (entries.length === 0) throw new Error("no model pages on the leaderboard")
-      const settled = await Promise.allSettled(
-        entries.map(async ([, page]) => {
-          const url = page.endsWith(".json") ? page : `${page}.json`
-          const response = await fetch(url, { signal: AbortSignal.timeout(5_000) })
-          if (!response.ok) throw new Error(`opencode.ai answered ${response.status}`)
-          return parseModelBenchmarks(await response.json())
-        }),
-      )
+      const response = await fetch(BENCHMARK_URL, { signal: AbortSignal.timeout(10_000) })
+      if (!response.ok) throw new Error(`models.opencode.ai answered ${response.status}`)
+      const catalog: any = await response.json()
+      // The catalog payload nests models as an array or an id-keyed record
+      // (the stats app's readCatalogModels accepts all three shapes).
+      const entries = Array.isArray(catalog?.models)
+        ? catalog.models
+        : catalog?.models && typeof catalog.models === "object"
+          ? Object.values(catalog.models)
+          : []
+      if (entries.length === 0) throw new Error("empty or unrecognized model catalog")
       const scores: Record<string, BenchmarkScore[]> = {}
       let answered = 0
-      settled.forEach((result, index) => {
-        if (result.status !== "fulfilled") return
+      for (const entry of entries) {
+        const id = typeof entry?.id === "string" ? entry.id : ""
+        const slug = id.split("/").pop() ?? ""
+        const alias = poolAlias(slug)
+        if (!alias) continue
+        const rows = parseModelBenchmarks(entry?.benchmarks)
+        if (rows.length === 0) continue
+        if (scores[alias] !== undefined) continue
+        scores[alias] = rows
         answered += 1
-        if (result.value.length > 0) scores[entries[index]![0]] = result.value
-      })
-      if (answered === 0) throw new Error("no model page answered")
-      BENCHMARK_SCORES = aliasIndex(scores)
+      }
+      if (answered === 0) throw new Error("no model in the catalog reports benchmarks")
+      BENCHMARK_SCORES = new Map(Object.entries(scores))
       BENCHMARK_AT = Date.now()
       try {
         await (ctx as any).storage?.set?.(BENCHMARK_SNAPSHOT_KEY, {
@@ -1248,7 +1256,7 @@ async function loadBenchmarks(ctx: any, topK: number = DEFAULT_POOL.topK): Promi
         })
       } catch {}
       console.log(
-        `[jev] route: benchmarks live (${Object.keys(scores).length} of ${entries.length} models scored)`,
+        `[jev] route: benchmarks live (${answered} of ${entries.length} catalog models scored)`,
       )
     } catch (err) {
       const live = String((err as Error)?.message ?? err)
@@ -2035,12 +2043,6 @@ export default Plugin.define({
           : ""
       return `${poolShapeText(cfg)} of the top ${cfg.topK}${ctx}`
     }
-    const widestPoolTopK = (): number =>
-      maxPoolTopK([
-        kindPoolConfig("default"),
-        kindPoolConfig("review"),
-        ...allRouteEntries.flatMap((entry) => (entry.poolConfig ? [entry.poolConfig] : [])),
-      ])
     // The entry every review-kind pool stays disjoint from. A disabled
     // `default` still owns its shape, so review subtracts it either way.
     const defaultRouteEntry =
@@ -3029,7 +3031,9 @@ export default Plugin.define({
           agentFloor > cfg.minContext ? { ...cfg, minContext: agentFloor } : cfg
         const cfg = withFloor(entry.poolConfig ?? DEFAULT_POOL_SPLITS[entry.kind])
         if (entry.sources.pool === "own" && entry.key !== entry.kind) {
-          return poolCandidates(poolCut(pool, LEADERBOARD, cfg, { consent: CONSOLE_CONSENT }))
+          return poolCandidates(
+            poolCut(pool, LEADERBOARD, cfg, { consent: CONSOLE_CONSENT, benchmarks: BENCHMARK_SCORES }),
+          )
         }
         const split = defaultPoolSplit(pool, LEADERBOARD, {
           // The floor applies to the split this entry draws from; the sibling
@@ -3038,6 +3042,7 @@ export default Plugin.define({
           default: entry.kind === "default" ? withFloor(kindPoolConfig("default")) : kindPoolConfig("default"),
           review: entry.kind === "review" ? withFloor(kindPoolConfig("review")) : kindPoolConfig("review"),
           consent: CONSOLE_CONSENT,
+          benchmarks: BENCHMARK_SCORES,
         })
         return poolCandidates(split[entry.kind])
       }
@@ -3059,7 +3064,7 @@ export default Plugin.define({
         // later prompts pick the ranking up from the module snapshot.
         if (sourceNeedsLeaderboard) void loadLeaderboard(ctx)
         if (sourceNeedsLeaderboard) void loadGoLimits(emitJevWarning)
-        if (sourceNeedsBenchmarks) void loadBenchmarks(ctx, widestPoolTopK())
+        if (sourceNeedsBenchmarks) void loadBenchmarks(ctx)
         sourceFetched = true
         sourceCache = favorites
         if (favorites.length > 0 || LEADERBOARD.length > 0) {
@@ -3091,7 +3096,7 @@ export default Plugin.define({
         await loadConsoleConsent()
         if (sourceNeedsLeaderboard) await loadLeaderboard(ctx)
         if (sourceNeedsLeaderboard) await loadGoLimits(emitJevWarning)
-        if (sourceNeedsBenchmarks) await loadBenchmarks(ctx, widestPoolTopK())
+        if (sourceNeedsBenchmarks) await loadBenchmarks(ctx)
         const rows: JevStatusInfo["pools"] = []
         for (const entry of routeEntries) {
           const sourced = (await resolveRouteSources(entry)) ?? []
@@ -3173,7 +3178,7 @@ export default Plugin.define({
         if (pool.length === 0) {
           return { source, cheap: [], popular: [], strong: [], routes: [], consentBlocked: [] }
         }
-        const orders = rankPoolOrders(pool, LEADERBOARD, { consent: CONSOLE_CONSENT })
+        const orders = rankPoolOrders(pool, LEADERBOARD, { consent: CONSOLE_CONSENT, benchmarks: BENCHMARK_SCORES })
         // Every enabled routing entry's usable candidates, so the panel can
         // mark which routes can actually route to a ranked model.
         const routes = rows
@@ -3303,7 +3308,7 @@ export default Plugin.define({
             void loadConsoleConsent()
             if (sourceNeedsLeaderboard) void loadLeaderboard(ctx)
             if (sourceNeedsLeaderboard) void loadGoLimits(emitJevWarning)
-            if (sourceNeedsBenchmarks) void loadBenchmarks(ctx, widestPoolTopK())
+            if (sourceNeedsBenchmarks) void loadBenchmarks(ctx)
             let combined = uniqueCandidates([
               ...entry.candidates,
               ...(entry.usePool ? defaultCandidates(entry, agentProfile?.minContext ?? 0) : []),

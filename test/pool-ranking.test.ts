@@ -37,9 +37,11 @@ describe("rankPoolOrders", () => {
     const orders = rankPoolOrders(POOL, ["p", "q", "r"], { review: noReview })
     // The window is the leaderboard top 18; T is unranked and must not appear
     // even though its catalog-wide benchmark score is the pool's highest.
+    // Percentile scoring is ordinal per group, so P and Q tie here (each wins
+    // one group) and the model-id tiebreak orders p first.
     expect(orders.cheap.map((m) => m.modelID)).toEqual(["p", "q", "r"])
     expect(orders.popular.map((m) => m.modelID)).toEqual(["p", "q", "r"])
-    expect(orders.strong.map((m) => m.modelID)).toEqual(["q", "p", "r"])
+    expect(orders.strong.map((m) => m.modelID)).toEqual(["p", "q", "r"])
   })
 
   test("the first strong entry equals poolCut's pick over the same window", () => {

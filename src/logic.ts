@@ -842,6 +842,10 @@ export interface BenchmarkScore {
   score: number
 }
 
+/** Catalog-wide benchmark rows keyed by `poolAlias`, the strong axis's
+ * reference population (see `strengthDetails`). */
+export type BenchmarkUniverse = ReadonlyMap<string, readonly BenchmarkScore[]>
+
 /** Catalog + public-stat facts for one model offered to the router. A
  * whitelist by construction: never a spread of the host's model info, which
  * carries `headers`/`body`/`settings` overlays that must not leave the
@@ -995,7 +999,8 @@ const poolMinContext = (value: unknown, fallback: number): number =>
 /** Parses one inlined pool cut (`pool` as an object). Missing or
  * malformed fields keep the kind's built-in default, so a typo never silently
  * disables an axis the user did not mention; `0` is a valid count. `topK`
- * clamps 1-40 (one benchmark page is fetched per window model). */
+ * clamps 1-40 (the benchmark universe is one catalog fetch, but the window
+ * still bounds the candidate list). */
 export function parsePoolSplit(raw: unknown, kind: RouteEntryKind = "default"): PoolSplitConfig {
   const defaults = DEFAULT_POOL_SPLITS[kind]
   const entry = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, any>) : {}
@@ -1588,36 +1593,66 @@ export interface StrengthDetail {
 
 /** The strong axis over one window. Every benchmark result in the 0-100 range
  * is comparable enough to read as a pass rate; other scales (Elo ratings,
- * Codeforces points) are ignored. A model's score is the mean of its best run
- * per benchmark name and version, relative to the best model in that same
- * group, so a benchmark where everyone scores 30 still differentiates. Groups
- * with fewer than three models are ignored, and a model reporting few groups is
- * pulled toward the neutral 0.5 so broad-but-shallow coverage cannot top the
- * axis. A model reporting nothing sits at 0.5. When no group is usable (the
- * fetch failed, or a catalog that is not on opencode.ai/data), the axis falls
- * back to the output-price percentile, reproducing the pre-benchmark ranking.
- * That fallback reports zero groups. */
-export function strengthDetails(models: readonly PoolModel[]): StrengthDetail {
+ * Codeforces points) are ignored. When a catalog-wide benchmark universe is
+ * supplied, each result is scored as its percentile within the same benchmark
+ * group across every catalog model that reports it - so a cheap flash model is
+ * compared against the whole field that publishes the benchmark, not just the
+ * window peers that happen to share its lab's card - and a model's score is
+ * the mean of those percentiles over its groups. Groups with fewer than three
+ * reporting models are ignored. A model reporting few groups is pulled toward
+ * the neutral 0.5 so broad-but-shallow coverage cannot top the axis; a model
+ * reporting nothing sits at 0.5. Without a universe the groups form from the
+ * passed models' own rows (the relative strength the `<candidate-models>`
+ * block shows), scored the same way. When no group is usable (the fetch
+ * failed, or a catalog that reports no benchmarks), the axis falls back to the
+ * output-price percentile, reproducing the pre-benchmark ranking. That
+ * fallback reports zero groups. */
+export function strengthDetails(
+  models: readonly PoolModel[],
+  universe?: ReadonlyMap<string, readonly BenchmarkScore[]>,
+): StrengthDetail {
+  // Catalog-wide contributors are keyed synthetically so a window model's own
+  // rows are never counted twice; the model resolves to its contributor via
+  // its alias set. Without a universe each model contributes its own rows.
+  const contributors: Array<{ key: string; rows: readonly BenchmarkScore[] }> = []
+  const selfKey = new Map<string, string>()
+  if (universe && universe.size > 0) {
+    for (const [alias, rows] of universe) contributors.push({ key: `\u0000${alias}`, rows })
+    for (const model of models) {
+      for (const alias of poolAliases(model)) {
+        if (!universe.has(alias)) continue
+        selfKey.set(candidateKey(model), `\u0000${alias}`)
+        break
+      }
+    }
+  } else {
+    for (const model of models) {
+      const key = candidateKey(model)
+      contributors.push({ key, rows: model.benchmarks ?? [] })
+      selfKey.set(key, key)
+    }
+  }
   const groups = new Map<string, Map<string, number>>()
-  for (const model of models) {
-    const key = candidateKey(model)
-    for (const bench of model.benchmarks ?? []) {
+  for (const { key, rows } of contributors) {
+    for (const bench of rows) {
       if (!(bench.score >= 0 && bench.score <= 100)) continue
       const group = `${bench.name}\u0000${bench.version ?? ""}`
-      const rows = groups.get(group) ?? new Map<string, number>()
-      const prior = rows.get(key)
-      if (prior === undefined || bench.score > prior) rows.set(key, bench.score)
-      groups.set(group, rows)
+      const rowsOf = groups.get(group) ?? new Map<string, number>()
+      const prior = rowsOf.get(key)
+      if (prior === undefined || bench.score > prior) rowsOf.set(key, bench.score)
+      groups.set(group, rowsOf)
     }
   }
   const usable = [...groups.values()].filter((rows) => rows.size >= 3)
   const totals = new Map<string, { sum: number; n: number }>()
   for (const rows of usable) {
-    const best = Math.max(...rows.values())
-    if (!(best > 0)) continue
+    const values = [...rows.values()]
     for (const [key, score] of rows) {
+      const below = values.filter((value) => value < score).length
+      const equal = values.filter((value) => value === score).length
+      const percentile = (below + (equal - 1) / 2) / (values.length - 1)
       const entry = totals.get(key) ?? { sum: 0, n: 0 }
-      entry.sum += score / best
+      entry.sum += percentile
       entry.n += 1
       totals.set(key, entry)
     }
@@ -1628,7 +1663,7 @@ export function strengthDetails(models: readonly PoolModel[]): StrengthDetail {
   const evidence = new Map<string, number>()
   for (const model of models) {
     const key = candidateKey(model)
-    const entry = totals.get(key)
+    const entry = totals.get(selfKey.get(key) ?? key)
     if (entry) evidence.set(key, entry.n)
     scores.set(key, entry ? (entry.sum + 0.5 * PRIOR_WEIGHT) / (entry.n + PRIOR_WEIGHT) : 0.5)
   }
@@ -1636,8 +1671,11 @@ export function strengthDetails(models: readonly PoolModel[]): StrengthDetail {
 }
 
 /** The strong axis scores alone (see `strengthDetails`). */
-export function strengthScores(models: readonly PoolModel[]): Map<string, number> {
-  return strengthDetails(models).scores
+export function strengthScores(
+  models: readonly PoolModel[],
+  universe?: ReadonlyMap<string, readonly BenchmarkScore[]>,
+): Map<string, number> {
+  return strengthDetails(models, universe).scores
 }
 
 /** The `n` highest scores (unknown last). Equal scores break toward the
@@ -1841,7 +1879,7 @@ function poolWindow(
  * cache-adjusted token cost). The strength axis percentiles the benchmark
  * observations on each model's opencode.ai/data page, grouped by benchmark name
  * and version; a model with no usable benchmark falls back to its measured
- * output price, so a catalog without benchmark pages ranks exactly as before.
+ * output price, so a catalog without benchmark rows ranks exactly as before.
  *
  * Default-kind picks are filtered to the large-model class: an authenticated
  * Console lists small free tiers (200k-262k context) beside the 1M-context
@@ -1871,14 +1909,26 @@ export function defaultPoolSplit(
     /** Cut for the `kind: "review"` pair; defaults to the built-in shape. */
     review?: PoolSplitConfig
     consent?: TrainingConsent
+    /** Catalog-wide benchmark rows for the strong axis (see `strengthDetails`). */
+    benchmarks?: BenchmarkUniverse
   } = {},
 ): PoolSplit {
   const defaultCfg = options.default ?? DEFAULT_POOL_SPLITS.default
   const reviewCfg = options.review ?? DEFAULT_POOL_SPLITS.review
-  const { window, review } = poolWindows(models, leaderboard, defaultCfg, reviewCfg, options.consent)
+  const { window, review } = poolWindows(
+    models,
+    leaderboard,
+    defaultCfg,
+    reviewCfg,
+    options.consent,
+    options.benchmarks,
+  )
   const reviewKeys = new Set(review.map(candidateKey))
   const defaultWindow = window.filter((model) => !reviewKeys.has(candidateKey(model)))
-  return { default: poolSlots(defaultWindow, defaultCfg, strengthScores(defaultWindow)), review }
+  return {
+    default: poolSlots(defaultWindow, defaultCfg, strengthScores(defaultWindow, options.benchmarks)),
+    review,
+  }
 }
 
 /** The two windows the built-in pair draws from: the full default-kind window
@@ -1891,10 +1941,11 @@ function poolWindows(
   defaultCfg: PoolSplitConfig,
   reviewCfg: PoolSplitConfig,
   consent?: TrainingConsent,
+  benchmarks?: BenchmarkUniverse,
 ): { window: PoolModel[]; review: PoolModel[] } {
   const usable = models.filter((model) => !needsTrainingOptIn(model, consent))
   const reviewWindow = poolWindow(usable, leaderboard, reviewCfg)
-  const review = poolSlots(reviewWindow, reviewCfg, strengthScores(reviewWindow))
+  const review = poolSlots(reviewWindow, reviewCfg, strengthScores(reviewWindow, benchmarks))
   const window = poolWindow(usable, leaderboard, defaultCfg)
   return { window, review }
 }
@@ -1906,11 +1957,11 @@ export function poolCut(
   models: readonly PoolModel[],
   leaderboard: readonly string[],
   cfg: PoolSplitConfig,
-  options: { consent?: TrainingConsent } = {},
+  options: { consent?: TrainingConsent; benchmarks?: BenchmarkUniverse } = {},
 ): PoolModel[] {
   const usable = models.filter((model) => !needsTrainingOptIn(model, options.consent))
   const window = poolWindow(usable, leaderboard, cfg)
-  return poolSlots(window, cfg, strengthScores(window))
+  return poolSlots(window, cfg, strengthScores(window, options.benchmarks))
 }
 
 /** One window ranking per source axis, for `/jev-status`'s expandable
@@ -1946,13 +1997,15 @@ export function rankPoolOrders(
     /** Cut for the review-kind picks; defaults to the built-in shape. */
     review?: PoolSplitConfig
     consent?: TrainingConsent
+    /** Catalog-wide benchmark rows for the strong axis (see `strengthDetails`). */
+    benchmarks?: BenchmarkUniverse
   } = {},
 ): PoolRankOrders {
   const blocked = models.filter((model) => needsTrainingOptIn(model, options.consent))
   const defaultCfg = options.default ?? DEFAULT_POOL_SPLITS.default
   const reviewCfg = options.review ?? DEFAULT_POOL_SPLITS.review
-  const { window } = poolWindows(models, leaderboard, defaultCfg, reviewCfg, options.consent)
-  const strength = strengthScores(window)
+  const { window } = poolWindows(models, leaderboard, defaultCfg, reviewCfg, options.consent, options.benchmarks)
+  const strength = strengthScores(window, options.benchmarks)
   const cheap = cheapestModels(window, window.length, poolRunCost)
   const strong = strongestModels(window, window.length, (model) => strength.get(candidateKey(model)))
   return { cheap, popular: [...window], strong, consentBlocked: blocked }

@@ -415,6 +415,38 @@ describe("strengthDetails", () => {
     expect(detail.groups.size).toBe(0)
     expect(detail.scores.get("opencode/pricey")).toBe(1)
   })
+
+  test("a benchmark universe scores the window against the whole field", () => {
+    const bench = (modelID: string, score: number) => ({
+      ...poolModel(modelID, 0.1, 1),
+      benchmarks: [{ name: "DeepSWE", version: "1.1", score }],
+    })
+    // The universe holds every catalog model reporting DeepSWE@1.1, so each
+    // window model is scored as its percentile against the whole field rather
+    // than divided by the window's own best: the flash model at 90 is only
+    // mid-field (0.83), the flagship at 95 tops it (1.0).
+    const universe = new Map<string, readonly { name: string; version?: string; score: number }[]>([
+      ["flash", [{ name: "DeepSWE", version: "1.1", score: 90 }]],
+      ["peer-a", [{ name: "DeepSWE", version: "1.1", score: 70 }]],
+      ["peer-b", [{ name: "DeepSWE", version: "1.1", score: 60 }]],
+      ["peer-c", [{ name: "DeepSWE", version: "1.1", score: 50 }]],
+      ["peer-d", [{ name: "DeepSWE", version: "1.1", score: 40 }]],
+      ["peer-e", [{ name: "DeepSWE", version: "1.1", score: 85 }]],
+      ["flagship", [{ name: "DeepSWE", version: "1.1", score: 95 }]],
+    ])
+    const flash = poolModel("flash", 0.1, 1)
+    const flagship = poolModel("flagship", 0.1, 1)
+    const detail = strengthDetails([flash, flagship], universe)
+    expect(detail.groups.get("opencode/flash")).toBe(1)
+    expect(detail.scores.get("opencode/flagship")!).toBeGreaterThan(detail.scores.get("opencode/flash")!)
+    expect(detail.scores.get("opencode/flagship")!).toBe((1 + 1.5) / 4)
+    // The same models without a universe form a two-model group, which is
+    // unusable (fewer than three reporters), so price percentiles decide and
+    // the tied prices tie.
+    const windowOnly = strengthDetails([flash, flagship])
+    expect(windowOnly.groups.size).toBe(0)
+    expect(windowOnly.scores.get("opencode/flash")).toBe(windowOnly.scores.get("opencode/flagship"))
+  })
 })
 
 describe("catalogModelFacts", () => {
