@@ -589,8 +589,8 @@ describe("parsePoolSplit", () => {
 
 describe("poolShapeText", () => {
   test("omits zero slots and keeps the familiar wording", () => {
-    expect(poolShapeText(DEFAULT_POOL_SPLITS.default)).toBe("1 cheap + 1 popular + 1 strong")
-    expect(poolShapeText(DEFAULT_POOL_SPLITS.review)).toBe("1 popular + 2 strong")
+    expect(poolShapeText(DEFAULT_POOL_SPLITS.default)).toBe("1 cheap + 1 popular")
+    expect(poolShapeText(DEFAULT_POOL_SPLITS.review)).toBe("2 strong")
   })
 
   test("an empty cut says so", () => {
@@ -658,20 +658,18 @@ describe("defaultPoolSplit", () => {
     "mimo-v2.6-pro",
   ]
 
-  test("review takes one popular and two strong, the default kind takes cheap, popular and strong", () => {
+  test("review takes two strong, the default kind takes cheap and popular", () => {
     const split = defaultPoolSplit(catalog, leaderboard)
-    // The top model by usage, then the two strongest remaining by output.
+    // The two strongest remaining by output price.
     expect(split.review.map((m) => m.modelID)).toEqual([
-      "deepseek-v4.1-flash",
       "deepseek-v4-pro",
-      "mimo-v2.6-pro",
+      "deepseek-v4.1-flash",
     ])
-    // Cheapest by list price, then the next-highest usage, then the strongest
-    // of what is left. Muse Spark is a `-contributor` model and stays out.
+    // Cheapest by list price, then the next-highest usage. Muse Spark is a
+    // `-contributor` model and stays out.
     expect(split.default.map((m) => m.modelID)).toEqual([
       "mimo-v2.6-flash",
       "glm-5.3-flash",
-      "gpt-6-luna",
     ])
   })
 
@@ -694,7 +692,7 @@ describe("defaultPoolSplit", () => {
 
   test("no benchmark on any model keeps the output-price ranking", () => {
     const split = defaultPoolSplit(catalog, leaderboard)
-    expect(split.review.map((m) => m.modelID)).toEqual(["deepseek-v4.1-flash", "deepseek-v4-pro", "mimo-v2.6-pro"])
+    expect(split.review.map((m) => m.modelID)).toEqual(["deepseek-v4-pro", "deepseek-v4.1-flash"])
   })
 
   test("the pools are disjoint and an unranked free model stays out", () => {
@@ -709,7 +707,7 @@ describe("defaultPoolSplit", () => {
       [poolModel("only", 1, 2), poolModel("other", 3, 4)],
       ["only", "other"],
     )
-    expect(split.review.map((m) => m.modelID)).toEqual(["only", "other"])
+    expect(split.review.map((m) => m.modelID)).toEqual(["other", "only"])
     expect(split.default).toEqual([])
   })
 
@@ -717,8 +715,8 @@ describe("defaultPoolSplit", () => {
     const split = defaultPoolSplit(catalog, [])
     const keys = [...split.default, ...split.review].map((m) => `${m.providerID}/${m.modelID}`)
     expect(new Set(keys).size).toBe(keys.length)
-    expect(split.review).toHaveLength(3)
-    expect(split.default).toHaveLength(3)
+    expect(split.review).toHaveLength(2)
+    expect(split.default).toHaveLength(2)
   })
 
   test("the default kind skips small and free models when a large paid model exists", () => {
@@ -784,8 +782,8 @@ describe("defaultPoolSplit", () => {
 
   test("each pick records the slot it was drawn for", () => {
     const split = defaultPoolSplit(catalog, leaderboard)
-    expect(split.default.map((m) => m.poolSlot)).toEqual(["cheap", "popular", "strong"])
-    expect(split.review.map((m) => m.poolSlot)).toEqual(["popular", "strong", "strong"])
+    expect(split.default.map((m) => m.poolSlot)).toEqual(["cheap", "popular"])
+    expect(split.review.map((m) => m.poolSlot)).toEqual(["strong", "strong"])
   })
 
   test("a popular slot keeps the models people actually drive", () => {
@@ -808,18 +806,17 @@ describe("defaultPoolSplit", () => {
       "minimax-m3.1-flash",
     ]
     const split = defaultPoolSplit(models, board)
-    // GLM-5.3-Flash is third by usage but neither the cheapest (MiMo Flash) nor
-    // the strongest (MiniMax), so only the popular slot admits it. GPT-6-Luna
-    // is cheaper and stays out.
+    // The cheap slot takes MiMo Flash (the lowest observed session cost) and
+    // the popular slot admits GLM-5.3-Flash, the best-ranked model review's
+    // strength picks left in the window (DeepSeek's top-usage slot is review's
+    // by output price here). GPT-6-Luna is next in usage and stays out.
     expect(split.default.map((m) => m.modelID)).toEqual([
       "mimo-v2.6-flash",
       "glm-5.3-flash",
-      "minimax-m3.1-flash",
     ])
     expect(split.review.map((m) => m.modelID)).toEqual([
-      "deepseek-v4.1-flash",
       "deepseek-v4-pro",
-      "mimo-v2.6-pro",
+      "deepseek-v4.1-flash",
     ])
   })
 })

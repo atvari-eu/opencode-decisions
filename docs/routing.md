@@ -25,7 +25,7 @@ Jev can pick how each turn runs: the reasoning effort and, optionally, the model
 
 Both are enabled by default. Any other key registers an extra entry: `"routes": { "triage": { "candidates": [...] } }` appears as `opencode-decisions/triage`. Selecting an entry is the only way routing engages; each prompt is routed to a real `(model, effort)` pair and the session returns to its entry at idle (only plugin-made switches are reset - a manual pick stays put).
 
-Every entry accepts the same fields: `kind` (`default` or `review`), `name`, `aliases`, `candidates`, `favorites`, `pool`, `fallback`, and `minConfidence`. An entry is on unless its key is set to `false`. The built-in cuts live on the built-in entries: `routes.default.pool` (`1 cheap + 1 popular + 1 strong`) and `routes.review.pool` (`1 popular + 2 strong`). Every entry's `pool` accepts the same shape, so a custom entry inlines its own cut ([Pool cuts](#pool-cuts)).
+Every entry accepts the same fields: `kind` (`default` or `review`), `name`, `aliases`, `candidates`, `favorites`, `pool`, `fallback`, and `minConfidence`. An entry is on unless its key is set to `false`. The built-in cuts live on the built-in entries: `routes.default.pool` (`1 cheap + 1 popular`) and `routes.review.pool` (`2 strong`). Every entry's `pool` accepts the same shape, so a custom entry inlines its own cut ([Pool cuts](#pool-cuts)).
 
 - With no `candidates` and no enabled source (or with `pool: true`), the pool is the live Console catalog ranked by the public usage leaderboard. A `default`-kind entry takes the cheapest, the most-used and the strongest of its window, restricted to large models (>= 500k context) and with free and training-consent models removed. A `review`-kind entry takes the most-used model plus the two strongest of its window, without a size floor by default. Set `candidates` (or a source) to pin the pool instead; `pool: false` turns it off for that entry, and `pool: { ... }` inlines that entry's own cut for any kind.
 - `routes.<id>.name` sets the display name; `routes.<id>.aliases` adds search aliases (shown in the name, e.g. `Auto (Jev)`), because the picker search only matches model and provider names. A custom entry defaults its name to its key.
@@ -97,8 +97,8 @@ Every entry carries its own cut under its `pool` key; there is no separate pool 
 
 | Entry | Default cut | Window | Context floor |
 | --- | --- | --- | --- |
-| `routes.default.pool` | `1 cheap + 1 popular + 1 strong` | top 18 | 500k |
-| `routes.review.pool` | `1 popular + 2 strong` | top 18 | none |
+| `routes.default.pool` | `1 cheap + 1 popular` | top 18 | 500k |
+| `routes.review.pool` | `2 strong` | top 18 | none |
 
 A cut accepts `cheap`, `popular`, `strong`, `topK` (the leaderboard window it picks from, clamped 1-40), and `minContext` (context floor, `0` disables it). Omitted fields keep the kind's built-in value, so `"pool": { "strong": 3 }` only changes strength.
 

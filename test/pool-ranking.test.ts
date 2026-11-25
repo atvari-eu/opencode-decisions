@@ -49,9 +49,9 @@ describe("rankPoolOrders", () => {
   })
 
   test("ranks the full window: other cuts' picks stay visible", () => {
-    // Six equal-cost models; the built-in review cut (1 popular + 2 strong)
-    // takes a, d and e, but the ranking is over the whole window, so the
-    // review picks keep their strength positions.
+    // Six equal-cost models; the built-in review cut (2 strong) takes d and
+    // e, but the ranking is over the whole window, so the review picks keep
+    // their strength positions.
     const mk = (modelID: string, g: number) => ({
       providerID: "opencode",
       modelID,
@@ -70,9 +70,9 @@ describe("rankPoolOrders", () => {
     expect(orders.popular.map((m) => m.modelID)).toEqual(["a", "b", "c", "d", "e", "f"])
     expect(orders.strong.map((m) => m.modelID)).toEqual(["d", "e", "a", "b", "c", "f"])
     // The default cut still subtracts the review picks from its own window,
-    // so its strong pick stays the strongest of the remainder.
-    expect(split.default.filter((m) => m.poolSlot === "strong").map((m) => m.modelID)).toEqual(["f"])
-    expect(orders.strong[5]!.modelID).toBe("f")
+    // so its popular pick stays next in leaderboard order over the remainder.
+    expect(split.default.filter((m) => m.poolSlot === "cheap").map((m) => m.modelID)).toEqual(["a"])
+    expect(split.default.filter((m) => m.poolSlot === "popular").map((m) => m.modelID)).toEqual(["b"])
   })
 
   test("cheap ties by model id and orders unknown costs last", () => {

@@ -926,8 +926,8 @@ export interface PoolModel {
  * (`cheap`), highest public usage (`popular`), highest benchmark strength
  * (`strong`, output price as the fallback when a model has no benchmark) - so
  * a model the community drives cannot fall out just for being fourth cheapest.
- * Review picks first: it is the reviewer, so it takes strength and usage and
- * no cost slot. Default takes the remainder.
+ * Review picks first: it is the reviewer, so it takes strength only and no
+ * cost or usage slot. Default takes the remainder.
  * `defaultMinContext` keeps the default-kind picks out of the toy-model class:
  * the leaderboard also lists small 262k-context tiers beside the 1M-context
  * models people actually drive. It is a floor, not an exact-size test - a
@@ -936,9 +936,9 @@ export const DEFAULT_POOL = {
   topK: 18,
   defaultCheap: 1,
   defaultPopular: 1,
-  defaultStrong: 1,
+  defaultStrong: 0,
   reviewCheap: 0,
-  reviewPopular: 1,
+  reviewPopular: 0,
   reviewStrong: 2,
   defaultMinContext: 500_000,
   reviewMinContext: 0,
