@@ -2117,16 +2117,20 @@ export function entryExitPin(
 // availability check - the model ran on this session seconds ago. Pure
 // over rows + pin; refs accept either spelling (pins store "id" like
 // OpenCode emits it, some sources use "modelID"). `allowed` (candidate keys)
-// restricts the target to the entry's pool, so history never routes outside it.
+// restricts the target to the entry's pool, so history never routes outside
+// it; `enabledProviders` rejects a provider the host no longer serves even
+// when the stored pool or pin predates a policy change.
 export function emergencyRealModel(
   rows: ReadonlyArray<any>,
   pseudoProviderID: string,
   pin?: { to?: any; from?: any } | null,
   allowed?: ReadonlySet<string>,
+  enabledProviders?: ReadonlySet<string> | null,
 ): { providerID: string; modelID: string; variant?: string } | undefined {
   const consider = (ref: any): { providerID: string; modelID: string; variant?: string } | undefined => {
     const modelID = ref?.id ?? ref?.modelID
     if (!ref?.providerID || !modelID || ref.providerID === pseudoProviderID) return undefined
+    if (enabledProviders && !enabledProviders.has(ref.providerID)) return undefined
     if (allowed && !allowed.has(candidateKey({ providerID: ref.providerID, modelID }))) return undefined
     const variant =
       typeof ref?.variant === "string" && ref.variant.trim() !== "" && ref.variant !== "default"
@@ -2756,6 +2760,30 @@ export function findRegistryProvider(list: unknown, id: string): unknown {
     return entries[id]
   }
   return undefined
+}
+
+/** The provider ids a host provider registry still serves, or undefined when
+ * the registry cannot decide: no entries, or a shape without the `activation`
+ * field. The host's `enabled_providers` / `provider.use` policies remove
+ * denied providers from this registry or mark them `activation: "disabled"`,
+ * so an id missing here is not usable in this session even when the model
+ * catalog still lists its models. Absent means fail open: an undecidable or
+ * empty registry keeps the model-catalog-only behavior. */
+export function enabledProvidersOf(registry: unknown): Set<string> | undefined {
+  const entries = (registry as any)?.data ?? registry
+  const list: any[] = Array.isArray(entries)
+    ? entries
+    : entries && typeof entries === "object"
+      ? Object.entries(entries).map(([id, value]) => ({ id, ...(value as any) }))
+      : []
+  if (list.length === 0) return undefined
+  if (!list.some((entry) => typeof entry?.activation === "string")) return undefined
+  const out = new Set<string>()
+  for (const entry of list) {
+    if (typeof entry?.id !== "string" || entry.id === "") continue
+    if (entry.activation !== "disabled") out.add(entry.id)
+  }
+  return out
 }
 
 /** settings.baseURL of a host-registered provider, via the OpenCode provider

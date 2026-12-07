@@ -137,6 +137,7 @@ import {
   runModelChain,
   selectRunnableChain,
   shouldNotifyFallback,
+  enabledProvidersOf,
   emergencyRealModel,
   entryExitPin,
   pinOwnPick,
@@ -1348,7 +1349,7 @@ async function loadConsoleConsent(): Promise<void> {
 // model id would silently degrade into "routing off". Both entries register
 // by default; a user without a Console chat provider simply gets no default
 // pool (routing stays off) instead of being routed onto another provider.
-function consoleCatalogModels(models: Iterable<any>): PoolModel[] {
+function consoleCatalogModels(models: Iterable<any>, enabled?: ReadonlySet<string> | null): PoolModel[] {
   // The poolProvider option can tie the pool to one Console plan: an
   // `opencode-go` value is the OpenCode Go plan, whose catalog is the plan's
   // model list, so pay-as-you-go-only entries are not available under it.
@@ -1357,6 +1358,11 @@ function consoleCatalogModels(models: Iterable<any>): PoolModel[] {
   for (const info of models) {
     const providerID = typeof info?.providerID === "string" ? info.providerID : ""
     if (providerID !== "opencode" && providerID !== "opencode-go") continue
+    // Gate before dedupe: the leaderboard is provider-less, so a shared id is
+    // kept only once (usually the cheaper Go row). Filtering afterwards would
+    // drop the model entirely when that one row's provider is denied, even if
+    // the other Console plan still serves the same id.
+    if (enabled && !enabled.has(providerID)) continue
     if (poolProvider && providerID !== poolProvider) continue
     const modelID =
       typeof info?.id === "string" ? info.id : typeof info?.modelID === "string" ? info.modelID : ""
@@ -2040,6 +2046,10 @@ export default Plugin.define({
     // Usable pool keys per auto entry, recorded by the prompt hook. The
     // history restores (emergency move, wake) may only target these models.
     const routePoolKeys = new Map<string, Set<string>>()
+    // Provider allowlist from the host registry, shared by the prompt-time
+    // gate and the history-based wake exits. Null means undecidable (fail
+    // open); a failed refresh keeps the last decidable set.
+    const providerGate: { enabled: Set<string> | null } = { enabled: null }
     // A kind's built-in cut comes from that kind's built-in entry, so inlining
     // `pool` on `default`/`review` shapes the pair every `pool: true` entry
     // draws from; a disabled entry still owns it.
@@ -2963,6 +2973,24 @@ export default Plugin.define({
       const ROUTE_CATALOG_DELAY_MS = 250
       const ROUTE_BOOT_WINDOW_MS = 60_000
       const routeBootAt = Date.now()
+      // The host provider gate: `enabled_providers` / `provider.use` policies
+      // remove denied providers from the provider registry, while the model
+      // catalog can still list their models. A routing candidate or pool
+      // member whose provider the registry does not serve is unusable here,
+      // so routing and pools respect the same provider allowlist the session
+      // does. Fails open: a registry without the V2 `activation` shape, an
+      // empty registry, or an unreadable one decides nothing. The gate is read
+      // with every catalog refresh, not snapshotted at setup: config providers
+      // register after user-plugin setup, so a cached early read would deny
+      // them later. A failed read keeps the last decidable set.
+      const refreshProviderGate = async (): Promise<void> => {
+        try {
+          const enabled = enabledProvidersOf(await (ctx as any).provider?.list?.())
+          if (enabled) providerGate.enabled = enabled
+        } catch {}
+      }
+      const providerEnabled = (providerID: string): boolean =>
+        providerGate.enabled ? providerGate.enabled.has(providerID) : true
       const refreshListIndex = async (): Promise<void> => {
         try {
           const listed: any = await (ctx as any).model?.list?.()
@@ -2970,6 +2998,7 @@ export default Plugin.define({
           listIndex.map = new Map(data.map((m: any) => [`${m.providerID}/${m.id}`, m]))
           listIndex.at = Date.now()
         } catch {}
+        await refreshProviderGate()
       }
       await refreshListIndex()
       // Same idea as the leaderboard below: the workspace privacy switches are
@@ -3023,9 +3052,12 @@ export default Plugin.define({
       // not a ranking failure.
       let consolePoolNoticed = false
 
-      // The session catalog's Console models (both plans), deduped by id.
-      // The default pool ranks this and nothing else.
-      const consolePool = (): PoolModel[] => consoleCatalogModels(listIndex.map?.values() ?? [])
+      // The session catalog's Console models (both plans), deduped by id,
+      // restricted to providers the host still serves. The default pool ranks
+      // this and nothing else.
+      const consolePool = (): PoolModel[] => {
+        return consoleCatalogModels(listIndex.map?.values() ?? [], providerGate.enabled)
+      }
 
       // The pool an entry routes from: the Console catalog ranked by public
       // usage, split by cost and benchmark strength (cheapest for the default
@@ -3040,7 +3072,7 @@ export default Plugin.define({
           if (!consolePoolNoticed) {
             consolePoolNoticed = true
             console.log(
-              "[jev] route: the Console pool ranks only opencode/opencode-go models; none are listed in this session, so entries without candidates cannot route",
+              "[jev] route: the Console pool ranks only opencode/opencode-go models and the session's enabled providers serve none, so entries without candidates cannot route",
             )
           }
           return []
@@ -3148,15 +3180,21 @@ export default Plugin.define({
           const usable: Candidate[] = []
           for (const candidate of combined) {
             if (routeEntryKeys.has(candidateKey(candidate))) continue
+            if (!providerEnabled(candidate.providerID)) continue
             const info = await modelInfo(candidate.providerID, candidate.modelID)
             if (info && isAvailableModel(info)) usable.push(candidate)
           }
           let reason: string | undefined
           if (usable.length === 0) {
             if (declared.length === 0) {
+              const consoleServed =
+                !providerGate.enabled ||
+                ["opencode", "opencode-go"].some((id) => providerGate.enabled!.has(id))
               reason =
                 entry.usePool && consolePool().length === 0
-                  ? "the Console pool lists no opencode/opencode-go chat models in this session"
+                  ? consoleServed
+                    ? "the Console pool lists no opencode/opencode-go chat models in this session"
+                    : "the host's provider policy does not serve opencode/opencode-go in this session"
                   : "no candidates declared or sourced"
             } else if (combined.length === 0) {
               reason = entry.review
@@ -3384,6 +3422,16 @@ export default Plugin.define({
                 // Every pseudo entry routes FROM itself only - it is never a
                 // destination for any entry.
                 if (routeEntryKeys.has(candidateKey(candidate))) continue
+                // Provider the host denies (enabled_providers / provider.use):
+                // the model catalog can still list it, so check the registry.
+                if (!providerEnabled(candidate.providerID)) {
+                  const key = candidateKey(candidate)
+                  if (!noticedDrops.has(key)) {
+                    noticedDrops.add(key)
+                    console.log(`[jev] route: candidate provider is not enabled in this session - dropped: ${key}`)
+                  }
+                  continue
+                }
                 const info = await modelInfo(candidate.providerID, candidate.modelID)
                 // Absent from the session's domain entirely (provider not
                 // connected, workspace-disabled there) ...
@@ -3410,7 +3458,8 @@ export default Plugin.define({
             // them is listed a miss is config (disabled, wrong id), and after
             // the boot window a miss is config too - no waiting either way.
             const anyCandidateListed = (): boolean =>
-              !!listIndex.map && combined.some((c) => listIndex.map!.has(candidateKey(c)))
+              !!listIndex.map &&
+              combined.some((c) => providerEnabled(c.providerID) && listIndex.map!.has(candidateKey(c)))
             for (let attempt = 0; combined.length > 0; attempt++) {
               const usable = await filterUsable()
               if (usable.length > 0) {
@@ -3464,6 +3513,7 @@ export default Plugin.define({
               AUTO_PROVIDER,
               pin,
               routePoolKeys.get(candidateKey(entry)) ?? new Set(),
+              providerGate.enabled,
             )
             if (emergency) {
               try {
@@ -3564,7 +3614,7 @@ export default Plugin.define({
           if (entry && parkedEntry && !outcome?.switchTo) {
             if (fallbackForEntry) {
               const fallbackInfo = await modelInfo(fallbackForEntry.providerID, fallbackForEntry.modelID)
-              if (fallbackInfo && isAvailableModel(fallbackInfo)) {
+              if (fallbackInfo && isAvailableModel(fallbackInfo) && providerEnabled(fallbackForEntry.providerID)) {
                 outcome.logs.push(
                   `[jev] route: ${entry.modelID} could not route this turn - switching to fallback ${candidateKey(fallbackForEntry)}`,
                 )
@@ -3583,6 +3633,7 @@ export default Plugin.define({
                 AUTO_PROVIDER,
                 pin,
                 routePoolKeys.get(candidateKey(entry)) ?? new Set(),
+                providerGate.enabled,
               )
               if (emergency) {
                 const variantLabel = emergency.variant ? `@${emergency.variant}` : ""
@@ -3608,9 +3659,13 @@ export default Plugin.define({
                 // no last-used model, and a candidate the catalog could not
                 // resolve yet may still work at switch time - so try the
                 // first pool entry instead of leaving the turn on the entry.
+                // A provider the host denies is skipped: the registry removed
+                // it, so the switch could not succeed anyway.
                 const first =
                   usableCandidates[0] ??
-                  candidatePool.find((c) => !routeEntryKeys.has(candidateKey(c)))
+                  candidatePool.find(
+                    (c) => !routeEntryKeys.has(candidateKey(c)) && providerEnabled(c.providerID),
+                  )
                 if (first) {
                   outcome.logs.push(
                     `[jev] route: ${entry.modelID} could not route this turn - trying ${candidateKey(first)}`,
@@ -5282,7 +5337,13 @@ export default Plugin.define({
         try {
           wakePin = await (ctx as any).storage.get(`route-pin/${String(sessionID)}`)
         } catch {}
-        const emergency = emergencyRealModel(messages, AUTO_PROVIDER, wakePin, await routePoolKeysOf(entry))
+        const emergency = emergencyRealModel(
+          messages,
+          AUTO_PROVIDER,
+          wakePin,
+          await routePoolKeysOf(entry),
+          providerGate.enabled,
+        )
         if (!emergency) return false
         await (ctx as any).session.switchModel({
           sessionID,

@@ -15,6 +15,7 @@ import {
   type Candidate,
   effortModeFromLegacy,
   effortRoutingEnabled,
+  enabledProvidersOf,
   parseEffortMode,
   resolveEffortMode,
   emergencyRealModel,
@@ -836,6 +837,39 @@ describe("isAvailableModel", () => {
   })
 })
 
+describe("enabledProvidersOf", () => {
+  test("keeps every non-disabled provider of a V2 registry list", () => {
+    const registry = {
+      data: [
+        { id: "local", name: "Local", activation: "enabled" },
+        { id: "opencode", name: "OpenCode", activation: "auto" },
+        { id: "anthropic", name: "Anthropic", activation: "disabled" },
+      ],
+    }
+    expect(enabledProvidersOf(registry)).toEqual(new Set(["local", "opencode"]))
+  })
+
+  test("absent means denied: an id the registry drops is not in the set", () => {
+    // enabled_providers: ["local"] removes every other provider entirely.
+    expect(enabledProvidersOf([{ id: "local", activation: "enabled" }])).toEqual(new Set(["local"]))
+  })
+
+  test("a record-shaped registry reads the same", () => {
+    expect(
+      enabledProvidersOf({ opencode: { id: "opencode", activation: "auto" } }),
+    ).toEqual(new Set(["opencode"]))
+  })
+
+  test("undecidable shapes fail open", () => {
+    // No entries, or the 2.0.x shape without `activation`: the registry
+    // decides nothing and the model catalog stays the only gate.
+    expect(enabledProvidersOf(undefined)).toBeUndefined()
+    expect(enabledProvidersOf({ data: [] })).toBeUndefined()
+    expect(enabledProvidersOf([{ id: "munito" }])).toBeUndefined()
+    expect(enabledProvidersOf({ munito: { id: "munito" } })).toBeUndefined()
+  })
+})
+
 // ---------------------------------------------------------------------------
 // Emergency fallback: the last real model a session actually ran, used to
 // guarantee the auto entry is never the platform of an actual turn.
@@ -902,6 +936,16 @@ describe("emergencyRealModel", () => {
     const pin = { to: { providerID: PSEUDO, id: "auto" }, from: { providerID: "zeta", id: "gone" } }
     const rows = [{ type: "model-switched", model: { providerID: "acme", id: "fast" } }]
     expect(emergencyRealModel(rows, PSEUDO, pin, new Set(["acme/fast"]))).toEqual({ providerID: "acme", modelID: "fast" })
+  })
+
+  test("a provider the host no longer serves is never an emergency target", () => {
+    const rows = [{ type: "model-switched", model: { providerID: "acme", id: "fast" } }]
+    const pin = { to: { providerID: PSEUDO, id: "auto" }, from: { providerID: "acme", id: "fast" } }
+    expect(emergencyRealModel(rows, PSEUDO, pin, undefined, new Set(["zeta"]))).toBeUndefined()
+    expect(emergencyRealModel(rows, PSEUDO, pin, undefined, new Set(["acme"]))).toEqual({
+      providerID: "acme",
+      modelID: "fast",
+    })
   })
 
   test("undefined when nothing real is known and accepts both ref spellings", () => {
