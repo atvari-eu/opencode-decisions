@@ -89,7 +89,7 @@ Screening, scrubbing, the judgment tools (including `jev_find`), and the command
     {
       "package": "github:atvari-eu/opencode-decisions",
       "options": {
-        "model": "jev-1.13",           // judgment model (default: jev-1.13-free, or JEV_MODEL)
+        "model": "jev-1.13",           // judgment model (default: opencode/jev-1.13-free, or JEV_MODEL)
         "fallbacks": ["jev-1.13-free"], // optional retry chain on the same deployment
         "fallbackCooldownMs": 3600000, // 1 h; 0 retries the failed model on the next call
         "fallbackNotify": true,        // false silences the "using fallback" warning
@@ -125,7 +125,7 @@ Screening, scrubbing, the judgment tools (including `jev_find`), and the command
 | `tools` | on | [Tools & commands](docs/tools.md) |
 | `commands` | on | [Tools & commands](docs/tools.md) |
 | `cache` | on | [Tools & commands](docs/tools.md) |
-| `model` | `JEV_MODEL` env / `jev-1.13-free` | [Provider](docs/provider.md) |
+| `model` | `JEV_MODEL` env / `opencode/jev-1.13-free` | [Provider](docs/provider.md) |
 | `fallbacks` | none | [Provider](docs/provider.md#judgment-model-fallbacks) |
 | `fallbackCooldownMs` | `3600000` (1 h) | [Provider](docs/provider.md#judgment-model-fallbacks) |
 | `fallbackNotify` | `true` | [Provider](docs/provider.md#judgment-model-fallbacks) |

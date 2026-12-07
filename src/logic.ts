@@ -3860,13 +3860,17 @@ export async function runModelChain<T>(
 }
 
 /** Short display form for the footer marker and toasts: strips the redundant
- * "jev-" prefix (jev-1.13-free shows as "(jev:1.13-free)") and keeps custom
- * ids verbatim. Empty input yields "" so a marker slot can skip rendering. */
+ * "jev-" prefix (jev-1.13-free shows as "(jev:1.13-free)") and, for prefixed
+ * refs, the provider segment ahead of it (opencode/jev-1.13-free shows the
+ * same). Custom ids stay verbatim. Empty input yields "" so a marker slot can
+ * skip rendering. */
 export function jevModelTag(model: unknown): string {
   const id = typeof model === "string" ? model.trim() : ""
   if (!id) return ""
-  const bare = id.replace(/^jev-/, "")
-  return `(jev:${bare || id})`
+  const slash = id.lastIndexOf("/")
+  const base = slash >= 0 && id.slice(slash + 1).startsWith("jev-") ? id.slice(slash + 1) : id
+  const bare = base.replace(/^jev-/, "")
+  return `(jev:${bare || base})`
 }
 
 export interface JevModelRow {

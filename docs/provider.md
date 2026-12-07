@@ -57,7 +57,7 @@ Resolved once per plugin start (the key is never logged or persisted):
 2. **The OpenCode CLI credential store** - an API key or the active OAuth session. Console deployments read the `opencode` integration; host-registered providers read their own integration (`opencode auth login <provider-id>`). Re-read once when the endpoint rejects a cached key as expired/revoked/invalid. Skipped while `JEV_ENDPOINT` is set.
 3. **The legacy auth store** (`~/.local/share/opencode/auth.json`) - V1 installs and hand-planted keys; the V2 CLI no longer updates it.
 
-- `JEV_MODEL` sets the default judgment model (`jev-1.13-free`); the plugin's `model` option wins over the env, the env over the default. `fallbacks` extends that default into an ordered chain (above).
+- `JEV_MODEL` sets the default judgment model (`opencode/jev-1.13-free`); the plugin's `model` option wins over the env, the env over the default. `fallbacks` extends that default into an ordered chain (above).
 
 A missing key or failed call never produces a "successful" judgment: screen marks `unavailable`, tools throw. Endpoint diagnostics surface as themselves: 401 = credential rejection (expired key or wrong deployment), 402 = lack of funds, 403 = pairing or free-tier gate. The `fallbacks` chain never changes the endpoint or credentials; it only tries another model on the same deployment. There is no fallback chain between deployments.
 

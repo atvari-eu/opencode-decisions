@@ -102,6 +102,11 @@ describe("jevModelTag", () => {
   test("degenerate 'jev-' id keeps itself visible", () => {
     expect(jevModelTag("jev-")).toBe("(jev:jev-)")
   })
+
+  test("a provider-prefixed jev ref drops the provider for the tag", () => {
+    expect(jevModelTag("opencode/jev-1.13-free")).toBe("(jev:1.13-free)")
+    expect(jevModelTag("opencode-go/jev-1.14")).toBe("(jev:1.14)")
+  })
 })
 
 describe("describeModelRows", () => {

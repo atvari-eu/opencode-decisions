@@ -57,7 +57,7 @@
 //   host-registered id: TYPESAFE_API_KEY | CLI store entry of the provider
 //     id (`opencode auth login <provider>`) | legacy auth store entry
 //   explicit URL: TYPESAFE_API_KEY only (no id to pair with)
-//   JEV_MODEL (default: jev-1.13-free)
+//   JEV_MODEL (default: opencode/jev-1.13-free)
 //   - `model` plugin option wins over JEV_MODEL; both win over the default
 //
 // At init the deployment resolves and the configured model is ping-checked
@@ -673,7 +673,7 @@ function providerOptionText(option: ProviderOption): string {
 }
 
 function resolveModel(): string {
-  return OPTIONS_MODEL || process.env.JEV_MODEL || "jev-1.13-free"
+  return OPTIONS_MODEL || process.env.JEV_MODEL || "opencode/jev-1.13-free"
 }
 
 // Fingerprint of the deployment a given model would judge on: endpoint+model,
