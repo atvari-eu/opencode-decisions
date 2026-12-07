@@ -242,13 +242,15 @@ describe("/jev-models picker", () => {
     expect(dialogInput.actions.map((a: any) => a.bind)).toEqual(["ctrl+f", "ctrl+r"])
     expect(dialogInput.actions[0].title).toBe("Favorite")
 
-    // ctrl+f stars the selected ref in the favorites store
-    dialogInput.actions[0].onTrigger("jev-1.13-free")
+    // ctrl+f stars the selected ref in the favorites store and says so
+    await dialogInput.actions[0].onTrigger("opencode/jev-1.13-free")
     expect((harness.stores.get(JEV_FAVORITES_STORE_KEY)!.value as JevFavoritesStore).favorites).toEqual([
-      "jev-1.13-free",
+      "opencode/jev-1.13-free",
     ])
-    dialogInput.actions[0].onTrigger("jev-1.13-free")
+    expect(harness.toasts.at(-1)!.message).toContain("Starred Jev 1.13 Free")
+    await dialogInput.actions[0].onTrigger("opencode/jev-1.13-free")
     expect((harness.stores.get(JEV_FAVORITES_STORE_KEY)!.value as JevFavoritesStore).favorites).toEqual([])
+    expect(harness.toasts.at(-1)!.message).toContain("Unstarred Jev 1.13 Free")
 
     // escaping without a pick changes nothing
     harness.setPickValue(undefined)
@@ -271,6 +273,7 @@ describe("/jev-models picker", () => {
     harness.setPickValue(undefined)
     const store = harness.stores.get(JEV_FAVORITES_STORE_KEY)!
     ;(store.value as JevFavoritesStore).favorites = ["opencode-go/jev-c"]
+    harness.context.theme = { text: { action: { primary: { focused: "blue" } } } }
     harness.command.run("")
     await flush(2)
     const dialogInput = harness.selectCalls.at(-1)!
@@ -280,6 +283,8 @@ describe("/jev-models picker", () => {
         value: "opencode-go/jev-c",
         category: "Favorites",
         description: "OpenCode Go",
+        footer: "*",
+        footerColor: "blue",
       },
       { title: "Alpha", value: "opencode/jev-a", category: "OpenCode" },
       { title: "Beta", value: "opencode/jev-b", category: "OpenCode" },
@@ -297,6 +302,8 @@ describe("/jev-models picker", () => {
       value: "opencode-go/jev-c",
       category: undefined,
       description: "OpenCode Go",
+      footer: "*",
+      footerColor: "blue",
     })
     await harness.context.cleanup()
   })

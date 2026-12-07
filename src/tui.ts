@@ -84,6 +84,11 @@ interface SelectOptions {
     readonly value: string
     readonly description?: string
     readonly category?: string
+    /** Host DialogSelect fields passed through by dialog.select at runtime. */
+    readonly footer?: string
+    readonly footerColor?: unknown
+    readonly searchDescription?: string
+    readonly searchFooter?: string
   }>
   readonly actions?: ReadonlyArray<SelectAction>
 }
@@ -705,7 +710,16 @@ export default {
         // starring does not reorder the list until the dialog is reopened.
         const favoritesAtOpen = [...(favoritesStore[0]?.favorites ?? [])]
         const favorite = new Set(favoritesAtOpen)
+        const liveFavorites = new Set(favoritesAtOpen)
         const favoriteOptions = favoritesFirst(models, favoritesAtOpen)
+        const titleOf = new Map<string, string>(
+          models.map((m: any) => [m.id, typeof m.name === "string" && m.name.trim() !== "" ? m.name.trim() : m.id]),
+        )
+        // The native picker paints its favorite marker in the primary color.
+        // dialog.select spreads option fields into the host's dialog, so the
+        // footer and its runtime-only color reach the row. A host without the
+        // theme token still shows the marker in the default secondary color.
+        const primary = (context as any).theme?.text?.action?.primary?.focused
         // The dialog groups by category, but search results are flat: keep the
         // provider beside each name there (and in Favorites) as muted text.
         const providerOf = new Map<string, string>(
@@ -719,13 +733,24 @@ export default {
             bind: "ctrl+f",
             title: "Favorite",
             selection: "required" as const,
-            onTrigger: (id: unknown) => {
+            onTrigger: async (id: unknown) => {
               if (typeof id !== "string" || id === "") return
+              const adding = !liveFavorites.has(id)
               try {
-                favoritesStore[1]?.((draft: JevFavoritesStore) => {
+                await favoritesStore[1]?.((draft: JevFavoritesStore) => {
                   draft.favorites = toggleFavoriteRef(draft.favorites ?? [], id)
                 })
-              } catch {}
+              } catch {
+                toastOf("could not save the favorite", "error", 5_000)
+                return
+              }
+              if (adding) liveFavorites.add(id)
+              else liveFavorites.delete(id)
+              toastOf(
+                `${adding ? "Starred" : "Unstarred"} ${titleOf.get(id) ?? id} - reopen /jev-models to see the change`,
+                "success",
+                5_000,
+              )
             },
           },
           ...(pick
@@ -781,7 +806,15 @@ export default {
             return {
               title,
               value: m.id,
-              ...(starred ? { category: "Favorites" } : provider ? { category: provider } : {}),
+              ...(starred
+                ? {
+                    category: "Favorites",
+                    footer: "*",
+                    ...(primary === undefined ? {} : { footerColor: primary }),
+                  }
+                : provider
+                  ? { category: provider }
+                  : {}),
               ...(detail ? { description: detail } : {}),
             }
           }),
