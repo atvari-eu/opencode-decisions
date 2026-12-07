@@ -13,9 +13,8 @@
 //    TYPESAFE_API_KEY
 //
 // What the scenarios pin down:
-//  1. describe() lists the deployment's models bare (group OpenCode) plus
-//     every other configured provider's models as "<provider>/<id>" under its
-//     own group
+//  1. describe() lists every configured provider's models as "<provider>/<id>"
+//     under its own group, with the decision catalog's display names
 //  2. a pinned ref pings and judges on that provider's route with that
 //     provider's key, and the request body carries the bare model id
 //  3. the judgment cache keys stay per (endpoint, model)
@@ -23,6 +22,8 @@
 //  5. a custom "models" option stays one flat list
 //  6. under JEV_ENDPOINT every ref keeps the override: the ref id goes in the
 //     request body verbatim and fails closed at the endpoint's own diagnostic
+//  7. the deployment's own prefix still targets the resolved deployment,
+//     including a custom URL deployment
 
 import { afterAll, describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
@@ -56,12 +57,16 @@ afterAll(() => {
 const DECISION_CATALOG = {
   providers: {
     opencode: {
-      models: { "jev-c1": { type: "decision", provider: { api: "https://console.test/api" } } },
+      name: "OpenCode",
+      models: {
+        "jev-c1": { type: "decision", name: "Console Jev", provider: { api: "https://console.test/api" } },
+      },
     },
     otherp: {
+      name: "Other Provider",
       models: {
-        "jev-h1": { type: "decision", provider: { api: "https://host.test/v1" } },
-        "jev-h2": { type: "decision", provider: { api: "https://host.test/v1" } },
+        "jev-h1": { type: "decision", name: "Host One", provider: { api: "https://host.test/v1" } },
+        "jev-h2": { type: "decision", name: "Host Two", provider: { api: "https://host.test/v1" } },
       },
     },
   },
@@ -71,6 +76,7 @@ const GO_CATALOG = {
   data: [
     {
       id: "jev-1.14",
+      name: "Go Jev",
       type: "decision",
       api: { systemone: { base_url: "https://go.test/sysone/v1" } },
       go: { monthly_usage: { go: 10 } },
@@ -228,10 +234,10 @@ describe("multi-provider /jev-models picker (fake host, no network)", () => {
     try {
       const info = await boot1.describe({ sessionID: "ses_x" })
       expect(info.models).toEqual([
-        { id: "jev-c1", group: "OpenCode" },
-        { id: "opencode-go/jev-1.14", group: "OpenCode Go" },
-        { id: "otherp/jev-h1", group: "otherp" },
-        { id: "otherp/jev-h2", group: "otherp" },
+        { id: "opencode/jev-c1", name: "Console Jev", group: "OpenCode" },
+        { id: "opencode-go/jev-1.14", name: "Go Jev", group: "OpenCode Go" },
+        { id: "otherp/jev-h1", name: "Host One", group: "Other Provider" },
+        { id: "otherp/jev-h2", name: "Host Two", group: "Other Provider" },
       ])
     } finally {
       ;(stubFetch as any).restore()
@@ -288,6 +294,33 @@ describe("multi-provider /jev-models picker (fake host, no network)", () => {
     }
   })
 
+  test("the deployment's own prefix still pings the resolved endpoint with the bare id", async () => {
+    const boot1 = await boot({}, { ...KEYS, TYPESAFE_API_KEY: undefined })
+    try {
+      const consolePings = () => FETCHES.filter((f) => f.url === "https://console.test/api/systemone")
+      const before = consolePings().length
+      expect(await boot1.set({ sessionID: "ses_own", model: "opencode/jev-c1" })).toEqual({ ok: true })
+      expect(consolePings().length).toBe(before + 1)
+      const ping = consolePings().at(-1)!
+      expect(ping.auth).toBe("Bearer console-key")
+      expect(ping.model).toBe("jev-c1")
+    } finally {
+      ;(stubFetch as any).restore()
+    }
+  })
+
+  test("the own prefix keeps a custom URL deployment", async () => {
+    const boot1 = await boot({ provider: "https://custom.test/v1" }, KEYS)
+    try {
+      const customPings = () => FETCHES.filter((f) => f.url === "https://custom.test/v1")
+      expect(await boot1.set({ sessionID: "ses_custom", model: "opencode/jev-c1" })).toEqual({ ok: true })
+      expect(customPings().length).toBeGreaterThan(0)
+      expect(customPings().at(-1)!.model).toBe("jev-c1")
+    } finally {
+      ;(stubFetch as any).restore()
+    }
+  })
+
   test("describe reports the pick it served", async () => {
     const boot1 = await boot({}, KEYS)
     try {
@@ -303,7 +336,7 @@ describe("multi-provider /jev-models picker (fake host, no network)", () => {
     const boot1 = await boot({}, { ...KEYS, TYPESAFE_API_KEY: undefined })
     try {
       const info = await boot1.describe({ sessionID: "ses_x" })
-      expect(info.models.map((m: any) => m.id)).toEqual(["jev-c1", "opencode-go/jev-1.14"])
+      expect(info.models.map((m: any) => m.id)).toEqual(["opencode/jev-c1", "opencode-go/jev-1.14"])
     } finally {
       ;(stubFetch as any).restore()
     }

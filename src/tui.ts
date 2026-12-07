@@ -695,11 +695,25 @@ export default {
         }
         const pick = typeof info?.pick === "string" ? info.pick : ""
         const base = typeof info?.base === "string" ? info.base : ""
+        // Pins carry a "<provider>/<id>" ref; the chain base is still a bare
+        // id, so match it against the deployment's own section when there is
+        // no pin and mark that row as current.
+        const baseRef =
+          models.find((m: any) => m.id === base)?.id ??
+          (base ? models.find((m: any) => String(m.id).endsWith(`/${base}`))?.id : undefined)
         // Favorites snapshot at open: like the built-in /models picker,
         // starring does not reorder the list until the dialog is reopened.
         const favoritesAtOpen = [...(favoritesStore[0]?.favorites ?? [])]
         const favorite = new Set(favoritesAtOpen)
         const favoriteOptions = favoritesFirst(models, favoritesAtOpen)
+        // The dialog groups by category, but search results are flat: keep the
+        // provider beside each name there (and in Favorites) as muted text.
+        const providerOf = new Map<string, string>(
+          models.map((m: any) => [m.id, typeof m.group === "string" ? m.group : ""]),
+        )
+        const faultOf = new Map<string, string>(
+          models.filter((m: any) => typeof m.fault === "string" && m.fault !== "").map((m: any) => [m.id, m.fault]),
+        )
         const actions = [
           {
             bind: "ctrl+f",
@@ -732,22 +746,45 @@ export default {
         const picked = await dialog.select({
           title: "System One model for this session",
           placeholder: "filter models (enter picks, ctrl+f favorites, ctrl+r resets)...",
-          current: pick || (models.some((m: any) => m.id === base) ? base : undefined),
+          current: pick || baseRef,
           // Own matching and order: favorites first, then the picker order;
           // the default search would re-rank and bury them.
-          search: (query: string, options: readonly any[]) =>
-            options.filter((option) => option.title.toLowerCase().includes(query.toLowerCase())),
-          options: favoriteOptions.map((m: any) => ({
-            title: m.id,
-            value: m.id,
-            ...(favorite.has(m.id) ? { category: "Favorites" } : {}),
-            ...(typeof m.group === "string" && m.group && !favorite.has(m.id) ? { category: m.group } : {}),
-            ...(m.fault
-              ? { description: `no: ${m.fault}` }
-              : favorite.has(m.id)
-                ? { description: "(Favorite)" }
-                : {}),
-          })),
+          search: (query: string, options: readonly any[]) => {
+            const needle = query.trim().toLowerCase()
+            if (!needle) return options
+            const hits = options.filter((option) =>
+              `${option.title} ${option.category ?? ""} ${option.description ?? ""} ${option.value}`
+                .toLowerCase()
+                .includes(needle),
+            )
+            return hits.map((option) => {
+              const id = String(option.value)
+              const provider = providerOf.get(id) ?? ""
+              const fault = faultOf.get(id)
+              return {
+                ...option,
+                category: undefined,
+                description: [provider, fault ? `no: ${fault}` : ""].filter(Boolean).join(" · ") || undefined,
+              }
+            })
+          },
+          options: favoriteOptions.map((m: any) => {
+            const provider = providerOf.get(m.id) ?? ""
+            const title = typeof m.name === "string" && m.name.trim() !== "" ? m.name.trim() : m.id
+            const starred = favorite.has(m.id)
+            const fault = faultOf.get(m.id)
+            const detail = starred
+              ? [provider, fault ? `no: ${fault}` : ""].filter(Boolean).join(" · ")
+              : fault
+                ? `no: ${fault}`
+                : ""
+            return {
+              title,
+              value: m.id,
+              ...(starred ? { category: "Favorites" } : provider ? { category: provider } : {}),
+              ...(detail ? { description: detail } : {}),
+            }
+          }),
           actions,
         })
         if (!picked) return

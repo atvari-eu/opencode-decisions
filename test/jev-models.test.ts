@@ -15,7 +15,7 @@ describe("OpenCode Go decision models", () => {
     const body = {
       data: [
         { id: "glm-5.3", type: "chat" },
-        { id: "jev-1.14", type: "decision", api: { systemone: { base_url: "https://opencode.ai/inference/go/systemone/v1" } } },
+        { id: "jev-1.14", name: "Jev 1.14", type: "decision", api: { systemone: { base_url: "https://opencode.ai/inference/go/systemone/v1" } } },
         { id: "gemini-decision-1", type: "decision" },
         { type: "decision" },
       ],
@@ -23,13 +23,19 @@ describe("OpenCode Go decision models", () => {
     expect(parseGoDecisionModels(body)).toEqual({
       models: ["jev-1.14", "gemini-decision-1"],
       api: "https://opencode.ai/inference/go/systemone/v1",
+      names: { "jev-1.14": "Jev 1.14" },
     })
     expect(parseGoDecisionModels(null)).toEqual({ models: [] })
   })
 
-  test("describeModelRows carries the picker group", () => {
-    expect(describeModelRows([{ id: "jev-1.13", group: "OpenCode" }, "jev-x"])).toEqual([
-      { id: "jev-1.13", group: "OpenCode" },
+  test("describeModelRows carries the picker display name and group", () => {
+    expect(
+      describeModelRows([
+        { id: "opencode/jev-1.13", name: "Jev 1.13", group: "OpenCode" },
+        "jev-x",
+      ]),
+    ).toEqual([
+      { id: "opencode/jev-1.13", name: "Jev 1.13", group: "OpenCode" },
       { id: "jev-x" },
     ])
   })

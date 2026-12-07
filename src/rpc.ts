@@ -21,7 +21,7 @@ export const JEV_RPC_ID = "jev-config"
  * stored pin if any, and the picker's candidate ids with cached faults. */
 export interface JevModelsInfo {
   base: string
-  models: Array<{ id: string; fault?: string; group?: string }>
+  models: Array<{ id: string; name?: string; fault?: string; group?: string }>
   pick?: string
 }
 
@@ -188,7 +188,7 @@ const methods = {
           type: "array",
           items: {
             type: "object",
-            properties: { id: STRING, fault: STRING },
+            properties: { id: STRING, name: STRING, fault: STRING, group: STRING },
             required: ["id"],
             additionalProperties: false,
           },
@@ -281,7 +281,7 @@ const methods = {
           type: "array",
           items: {
             type: "object",
-            properties: { id: STRING, fault: STRING },
+            properties: { id: STRING, name: STRING, fault: STRING, group: STRING },
             required: ["id"],
             additionalProperties: false,
           },

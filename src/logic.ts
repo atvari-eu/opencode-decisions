@@ -899,9 +899,6 @@ export interface PoolModel {
   cacheReadCost?: number
   /** Context window, the model's only structured size signal in the catalog. */
   contextTokens?: number
-  /** Observed cost of one real session (USD), when opencode.ai/data reports
-   * it. More faithful than a list price for a cache-heavy agentic turn. */
-  sessionCost?: number
   /** Actual average token prices (USD per Mtok) measured by opencode.ai/data
    * ("Token cost"). What was paid, not the list price. */
   tokenInputCost?: number
@@ -1279,23 +1276,6 @@ export function parseModelBenchmarks(json: unknown): BenchmarkScore[] {
   return out
 }
 
-/** Parses the observed per-session cost table behind opencode.ai/data
- * (`sessionCost` in /data/index.json) into model id -> USD per session. The
- * table is shorter than the leaderboard: only models with enough paid usage
- * get a row, so a missing entry is normal and callers fall back to list price. */
-export function parseSessionCost(json: unknown): Record<string, number> {
-  const rows = (json as any)?.sessionCost
-  if (!Array.isArray(rows)) return {}
-  const costs: Record<string, number> = {}
-  for (const row of rows) {
-    const model = typeof row?.model === "string" ? row.model.trim() : ""
-    const cost = typeof row?.costPerSessionUsd === "number" ? row.costPerSessionUsd : NaN
-    if (model === "" || !Number.isFinite(cost) || cost < 0) continue
-    costs[model] = cost
-  }
-  return costs
-}
-
 /** Parses opencode.ai/data's actual average token prices ("Token cost"):
  * `tokenPricesUsdPer1M` -> model id -> USD per Mtok. Missing or malformed
  * sides are omitted; a model with no usable price keeps its catalog price. */
@@ -1471,21 +1451,16 @@ export function effectiveInputPrice(model: PoolModel): number | undefined {
   return input * (1 - ratio) + cached * ratio
 }
 
-/** The default split's cheap-axis cost: observed session cost when
- * opencode.ai/data reports it, otherwise the cache-adjusted token cost
- * (effective input plus output). Session cost is the real per-turn spend;
- * the token fallback still prices caching in, so a model with a steep cache
- * discount is not ranked by its list input price. A model with a known
- * OpenCode Go allowance is scaled by its plan's price over that allowance:
- * the same token costs less when the plan includes more of it. */
+/** The default split's cheap-axis cost: the cache-adjusted token cost
+ * (effective input plus output) in USD per Mtok. The token fallback still
+ * prices caching in, so a model with a steep cache discount is not ranked by
+ * its list input price. A model with a known OpenCode Go allowance is scaled
+ * by its plan's price over that allowance: the same token costs less when the
+ * plan includes more of it. */
 export function poolRunCost(model: PoolModel): number | undefined {
-  let raw: number | undefined
-  if (model.sessionCost !== undefined) raw = model.sessionCost
-  else {
-    const input = effectiveInputPrice(model)
-    const output = modelOutputPrice(model)
-    raw = input === undefined ? output : output === undefined ? input : input + output
-  }
+  const input = effectiveInputPrice(model)
+  const output = modelOutputPrice(model)
+  const raw = input === undefined ? output : output === undefined ? input : input + output
   if (raw === undefined) return undefined
   return raw * goAllowanceFactor(model.monthlyLimitUsd, model.goPlanUsd)
 }
@@ -1547,11 +1522,14 @@ export function parseTrainingConsent(body: unknown): TrainingConsent | undefined
 }
 
 /** Chooses between two entries for the same model id (the two Console plans
- * both serve it): the cheaper listed price wins. A tie or unknown price keeps
- * the first entry, so the projection stays deterministic. */
+ * both serve it): the cheaper run cost wins - cache-adjusted token cost scaled
+ * by the Go allowance, not the raw list price, so an entry whose plan makes
+ * the same token effectively cheaper survives even at a higher list price. A
+ * tie or unknown cost keeps the first entry, so the projection stays
+ * deterministic. */
 export function cheaperPoolModel(prior: PoolModel, next: PoolModel): PoolModel {
-  const priorCost = modelPrice(prior) ?? NO_COST
-  const nextCost = modelPrice(next) ?? NO_COST
+  const priorCost = poolRunCost(prior) ?? NO_COST
+  const nextCost = poolRunCost(next) ?? NO_COST
   return nextCost < priorCost ? next : prior
 }
 
@@ -1875,11 +1853,12 @@ function poolWindow(
  * miss one the community actually drives and can still escalate to a capable
  * one.
  *
- * The cheap axis prices in the observed cache mix (session cost first, then
- * cache-adjusted token cost). The strength axis percentiles the benchmark
- * observations on each model's opencode.ai/data page, grouped by benchmark name
- * and version; a model with no usable benchmark falls back to its measured
- * output price, so a catalog without benchmark rows ranks exactly as before.
+ * The cheap axis prices in the observed cache mix (cache-adjusted token cost,
+ * scaled by the Go allowance when known). The strength axis percentiles the
+ * benchmark observations on each model's opencode.ai/data page, grouped by
+ * benchmark name and version; a model with no usable benchmark falls back to
+ * its measured output price, so a catalog without benchmark rows ranks exactly
+ * as before.
  *
  * Default-kind picks are filtered to the large-model class: an authenticated
  * Console lists small free tiers (200k-262k context) beside the 1M-context
@@ -3892,49 +3871,63 @@ export function jevModelTag(model: unknown): string {
 
 export interface JevModelRow {
   id: string
+  /** Display name from the decision catalog, when it has one. */
+  name?: string
   /** The cached deployment fault for this id, when one was pinged and
    * failed; absent means available (or not verified yet). */
   fault?: string
-  /** Picker section label (the serving provider), absent for a flat list. */
+  /** The serving provider's display name, used as the picker section and as
+   * muted text beside the model in search and favorites. Absent for a flat
+   * list from the "models" option. */
   group?: string
 }
 
 /** Picker section labels for the known OpenCode providers. Other providers
- * show their provider id. Bare picker ids always mean the deployment's own
- * catalog; "<provider>/<id>" refs name another configured provider. */
+ * take their name from the decision catalog and fall back to their id. A
+ * grouped picker ref is always "<provider>/<id>"; bare ids only come from a
+ * custom "models" option or a pin saved before refs were prefixed. */
 export const PICKER_PROVIDER_LABELS: Record<string, string> = {
   opencode: "OpenCode",
   "opencode-go": "OpenCode Go",
 }
 
-/** The decision rows of the Go models endpoint and the System One api base
- * they name. Non-decision rows and rows without an id are skipped. */
-export function parseGoDecisionModels(body: unknown): { models: string[]; api?: string } {
+/** The decision rows of the Go models endpoint, their display names and the
+ * System One api base they name. Non-decision rows and rows without an id are
+ * skipped. */
+export function parseGoDecisionModels(body: unknown): { models: string[]; api?: string; names?: Record<string, string> } {
   const data = (body as { data?: unknown } | null | undefined)?.data
   if (!Array.isArray(data)) return { models: [] }
   const models: string[] = []
+  const names: Record<string, string> = {}
   let api: string | undefined = undefined
   for (const raw of data) {
-    const row = raw as { id?: unknown; type?: unknown; api?: { systemone?: { base_url?: unknown } } } | null | undefined
+    const row = raw as { id?: unknown; type?: unknown; name?: unknown; api?: { systemone?: { base_url?: unknown } } } | null | undefined
     if (row?.type !== "decision" || typeof row.id !== "string" || row.id === "") continue
     models.push(row.id)
+    if (typeof row.name === "string" && row.name.trim() !== "") names[row.id] = row.name.trim()
     const base = row.api?.systemone?.base_url
     if (api === undefined && typeof base === "string" && base.trim() !== "") api = base.trim()
   }
-  return { models, api }
+  return { models, api, ...(Object.keys(names).length > 0 ? { names } : {}) }
 }
 
 /** The describe() rows of the picker: candidate ids plus whatever verdict the
  * deployment check currently caches per id. */
 export function describeModelRows(
-  models: readonly (string | { id: string; group?: string })[],
+  models: readonly (string | { id: string; group?: string; name?: string })[],
   faultOf?: (id: string) => string | undefined,
 ): JevModelRow[] {
   return models.map((entry) => {
     const id = typeof entry === "string" ? entry : entry.id
     const group = typeof entry === "string" ? undefined : entry.group
+    const name = typeof entry === "string" ? undefined : entry.name
     const fault = faultOf?.(id)
-    return { id, ...(group ? { group } : {}), ...(fault ? { fault } : {}) }
+    return {
+      id,
+      ...(name ? { name } : {}),
+      ...(group ? { group } : {}),
+      ...(fault ? { fault } : {}),
+    }
   })
 }
 
@@ -4004,11 +3997,14 @@ export function settleUnverifiedJevSession(draft: JevLabelDraft, sessionID: stri
 export const DECISION_CATALOG_URL = "https://models.dev/catalog.json?type=decision"
 
 /** The deployment-relevant view of one provider catalog record: the decision
- * model ids it serves (record order preserved) and the System One api base
- * those models name (the first decision model's nested provider.api). */
+ * model ids it serves (record order preserved), their display names, the
+ * provider's display name, and the System One api base those models name
+ * (the first decision model's nested provider.api). */
 export interface DecisionProviderEntry {
   models: string[]
   api?: string
+  name?: string
+  names?: Record<string, string>
 }
 
 /** Flattens a models.dev decision-catalog body ({"providers": {...}}, or a
@@ -4023,17 +4019,28 @@ export function parseDecisionIndex(json: unknown): Record<string, DecisionProvid
     const models = (rawProvider as any).models
     if (!models || typeof models !== "object" || Array.isArray(models)) continue
     const ids: string[] = []
+    const names: Record<string, string> = {}
     let api: string | undefined = undefined
     for (const [modelId, rawModel] of Object.entries(models as Record<string, unknown>)) {
       if (!rawModel || typeof rawModel !== "object") continue
       if ((rawModel as any).type !== "decision") continue
       ids.push(modelId)
+      const name = (rawModel as any).name
+      if (typeof name === "string" && name.trim() !== "") names[modelId] = name.trim()
       if (api === undefined && typeof (rawModel as any).provider?.api === "string") {
         const url = ((rawModel as any).provider.api as string).trim()
         if (url !== "") api = url
       }
     }
-    if (ids.length > 0) out[providerId] = { models: ids, api }
+    if (ids.length > 0) {
+      const providerName = (rawProvider as any).name
+      out[providerId] = {
+        models: ids,
+        api,
+        ...(typeof providerName === "string" && providerName.trim() !== "" ? { name: providerName.trim() } : {}),
+        ...(Object.keys(names).length > 0 ? { names } : {}),
+      }
+    }
   }
   return out
 }

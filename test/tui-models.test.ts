@@ -208,11 +208,11 @@ describe("/jev-models picker", () => {
     sessionHolder.current = "s1"
     harness.setDescribe({
       base: "jev-1.13-free",
-      pick: "jev-1.13",
+      pick: "opencode/jev-1.13",
       models: [
-        { id: "jev-1.13-free" },
-        { id: "jev-1.13" },
-        { id: "jev-broken", fault: "401 unauthorized" },
+        { id: "opencode/jev-1.13-free", name: "Jev 1.13 Free", group: "OpenCode" },
+        { id: "opencode/jev-1.13", name: "Jev 1.13", group: "OpenCode" },
+        { id: "opencode-go/jev-broken", name: "Go Jev", group: "OpenCode Go", fault: "401 unauthorized" },
       ],
     })
     harness.command.run("")
@@ -220,11 +220,25 @@ describe("/jev-models picker", () => {
     expect(harness.calls.describe).toEqual([{ sessionID: "s1" }])
     const dialogInput = harness.selectCalls.at(-1)!
     expect(dialogInput.options).toEqual([
-      { title: "jev-1.13-free", value: "jev-1.13-free" },
-      { title: "jev-1.13", value: "jev-1.13" },
-      { title: "jev-broken", value: "jev-broken", description: "no: 401 unauthorized" },
+      { title: "Jev 1.13 Free", value: "opencode/jev-1.13-free", category: "OpenCode" },
+      { title: "Jev 1.13", value: "opencode/jev-1.13", category: "OpenCode" },
+      {
+        title: "Go Jev",
+        value: "opencode-go/jev-broken",
+        category: "OpenCode Go",
+        description: "no: 401 unauthorized",
+      },
     ])
-    expect(dialogInput.current).toBe("jev-1.13")
+    expect(dialogInput.current).toBe("opencode/jev-1.13")
+    // Search results are flat: the provider rides beside the display name.
+    expect(dialogInput.search("go jev", dialogInput.options)).toEqual([
+      {
+        title: "Go Jev",
+        value: "opencode-go/jev-broken",
+        category: undefined,
+        description: "OpenCode Go · no: 401 unauthorized",
+      },
+    ])
     expect(dialogInput.actions.map((a: any) => a.bind)).toEqual(["ctrl+f", "ctrl+r"])
     expect(dialogInput.actions[0].title).toBe("Favorite")
 
@@ -247,30 +261,57 @@ describe("/jev-models picker", () => {
     const harness = await setupCommand({ rpc: {}, dialog: true })
     sessionHolder.current = "s1"
     harness.setDescribe({
-      base: "jev-1.13-free",
+      base: "opencode/jev-1.13-free",
       models: [
-        { id: "jev-a" },
-        { id: "jev-b" },
-        { id: "jev-c" },
+        { id: "opencode/jev-a", name: "Alpha", group: "OpenCode" },
+        { id: "opencode/jev-b", name: "Beta", group: "OpenCode" },
+        { id: "opencode-go/jev-c", name: "Gamma", group: "OpenCode Go" },
       ],
     })
     harness.setPickValue(undefined)
     const store = harness.stores.get(JEV_FAVORITES_STORE_KEY)!
-    ;(store.value as JevFavoritesStore).favorites = ["jev-c"]
+    ;(store.value as JevFavoritesStore).favorites = ["opencode-go/jev-c"]
     harness.command.run("")
     await flush(2)
     const dialogInput = harness.selectCalls.at(-1)!
     expect(dialogInput.options).toEqual([
-      { title: "jev-c", value: "jev-c", category: "Favorites", description: "(Favorite)" },
-      { title: "jev-a", value: "jev-a" },
-      { title: "jev-b", value: "jev-b" },
+      {
+        title: "Gamma",
+        value: "opencode-go/jev-c",
+        category: "Favorites",
+        description: "OpenCode Go",
+      },
+      { title: "Alpha", value: "opencode/jev-a", category: "OpenCode" },
+      { title: "Beta", value: "opencode/jev-b", category: "OpenCode" },
     ])
-    // the dialog's own search keeps the favorites-first order
-    expect(dialogInput.search("e", dialogInput.options).map((o: any) => o.id ?? o.title)).toEqual([
-      "jev-c",
-      "jev-a",
-      "jev-b",
+    // the dialog's own search keeps the favorites-first order, and favorites
+    // carry the provider as muted text instead of a "(Favorite)" label
+    const hits = dialogInput.search("jev", dialogInput.options)
+    expect(hits.map((o: any) => o.value)).toEqual([
+      "opencode-go/jev-c",
+      "opencode/jev-a",
+      "opencode/jev-b",
     ])
+    expect(hits[0]).toEqual({
+      title: "Gamma",
+      value: "opencode-go/jev-c",
+      category: undefined,
+      description: "OpenCode Go",
+    })
+    await harness.context.cleanup()
+  })
+
+  test("an unpinned bare chain model still marks its prefixed row current", async () => {
+    const harness = await setupCommand({ rpc: {}, dialog: true })
+    sessionHolder.current = "s1"
+    harness.setDescribe({
+      base: "jev-1.13-free",
+      models: [{ id: "opencode/jev-1.13-free", name: "Jev 1.13 Free", group: "OpenCode" }],
+    })
+    harness.setPickValue(undefined)
+    harness.command.run("")
+    await flush(2)
+    expect(harness.selectCalls.at(-1)!.current).toBe("opencode/jev-1.13-free")
     await harness.context.cleanup()
   })
 

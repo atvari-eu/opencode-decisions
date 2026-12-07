@@ -34,6 +34,7 @@ const CATALOG_FIXTURE = {
         "jev-1.13": {
           id: "jev-1.13",
           type: "decision",
+          name: "Jev 1.13",
           structured_output: true,
           cost: { input: 0.042, output: 0 },
           canonical_model_id: "typesafe/jev-latest",
@@ -42,6 +43,7 @@ const CATALOG_FIXTURE = {
         "jev-1.13-free": {
           id: "jev-1.13-free",
           type: "decision",
+          name: "Jev 1.13 Free",
           cost: { input: 0, output: 0 },
           provider: { npm: "@ai-sdk/typesafe-ai", api: "https://opencode.ai/inference/systemone/v1" },
         },
@@ -54,7 +56,8 @@ const CATALOG_FIXTURE = {
     },
     greenpt: {
       id: "greenpt",
-      models: { metis: { type: "decision", provider: { api: "https://greenpt.example/v1" } } },
+      name: "GreenPT",
+      models: { metis: { type: "decision", name: "Metis", provider: { api: "https://greenpt.example/v1" } } },
     },
     "no-api": {
       id: "no-api",
@@ -78,6 +81,16 @@ describe("parseDecisionIndex", () => {
 
   test("decision models only, record order preserved, markers enforced", () => {
     expect(index.opencode?.models).toEqual(["jev-1.13", "jev-1.13-free"])
+  })
+
+  test("provider and decision-model display names are kept for the picker", () => {
+    expect(index.opencode?.name).toBe("OpenCode")
+    expect(index.opencode?.names).toEqual({
+      "jev-1.13": "Jev 1.13",
+      "jev-1.13-free": "Jev 1.13 Free",
+    })
+    expect(index.greenpt?.name).toBe("GreenPT")
+    expect(index.greenpt?.names).toEqual({ metis: "Metis" })
   })
 
   test("the chat base is never picked - only each model record's nested provider.api", () => {

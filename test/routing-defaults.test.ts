@@ -29,7 +29,6 @@ import {
   parseLeaderboardPages,
   parseModelBenchmarks,
   parsePoolSplit,
-  parseSessionCost,
   parseTokenCost,
   parseTrainingConsent,
   percentileRanks,
@@ -56,14 +55,12 @@ const sizedModel = (
   inputCost: number,
   outputCost: number,
   contextTokens: number,
-  sessionCost?: number,
 ) => ({
   providerID: "opencode",
   modelID,
   inputCost,
   outputCost,
   contextTokens,
-  ...(sessionCost === undefined ? {} : { sessionCost }),
 })
 
 describe("parseLeaderboard", () => {
@@ -139,29 +136,6 @@ describe("parseModelBenchmarks", () => {
     expect(parseModelBenchmarks(undefined)).toEqual([])
     expect(parseModelBenchmarks({ model: {} })).toEqual([])
     expect(parseModelBenchmarks("nope")).toEqual([])
-  })
-})
-
-describe("parseSessionCost", () => {
-  test("reads sessionCost into model id -> USD per session", () => {
-    const json = {
-      sessionCost: [
-        { model: "a", costPerSessionUsd: 0.01 },
-        { model: " b ", costPerSessionUsd: 0.02 },
-        { model: "", costPerSessionUsd: 1 },
-        { model: "c", costPerSessionUsd: -1 },
-        { model: "d", costPerSessionUsd: "x" },
-        { model: "e" },
-      ],
-    }
-    expect(parseSessionCost(json)).toEqual({ a: 0.01, b: 0.02 })
-  })
-
-  test("absent or malformed data yields no costs", () => {
-    expect(parseSessionCost(undefined)).toEqual({})
-    expect(parseSessionCost({})).toEqual({})
-    expect(parseSessionCost({ sessionCost: {} })).toEqual({})
-    expect(parseSessionCost("nope")).toEqual({})
   })
 })
 
@@ -799,17 +773,22 @@ describe("defaultPoolSplit", () => {
     expect(on.default.map((m) => m.modelID)).toEqual(["large-free", "large-paid"])
   })
 
-  test("observed session cost outranks list price for the default kind's cheap picks", () => {
+  test("measured token prices outrank the catalog list for the default kind's cheap picks", () => {
     const models = [
-      sizedModel("list-cheap", 0.01, 0.01, 1_000_000, 0.5),
-      sizedModel("session-cheap", 0.5, 0.5, 1_000_000, 0.01),
+      sizedModel("list-cheap", 0.01, 0.01, 1_000_000),
+      sizedModel("measured-cheap", 0.5, 0.5, 1_000_000),
     ]
     const split = defaultPoolSplit(
-      models,
+      models.map((m) => ({
+        ...m,
+        ...(m.modelID === "measured-cheap"
+          ? { tokenInputCost: 0.005, tokenOutputCost: 0.005, tokenCachedInputCost: 0.0001, cacheRatio: 0.9 }
+          : {}),
+      })),
       models.map((model) => model.modelID),
       { review: cut({ strong: 0, popular: 0 }, "review"), default: cut({ cheap: 1, popular: 0, strong: 0 }) },
     )
-    expect(split.default.map((m) => m.modelID)).toEqual(["session-cheap"])
+    expect(split.default.map((m) => m.modelID)).toEqual(["measured-cheap"])
   })
 
   test("each pick records the slot it was drawn for", () => {
@@ -820,11 +799,11 @@ describe("defaultPoolSplit", () => {
 
   test("a popular slot keeps the models people actually drive", () => {
     const models = [
-      sizedModel("deepseek-v4.1-flash", 0.3, 1.2, 1_000_000, 0.0487),
-      sizedModel("glm-5.3-flash", 0.15, 0.5, 1_000_000, 0.0367),
-      sizedModel("mimo-v2.6-flash", 0.14, 0.28, 1_048_576, 0.0116),
-      sizedModel("gpt-6-luna", 0.1, 0.5, 1_050_000, 0.0124),
-      sizedModel("deepseek-v4-pro", 0.66, 1.98, 1_000_000, 0.2319),
+      sizedModel("deepseek-v4.1-flash", 0.3, 1.2, 1_000_000),
+      sizedModel("glm-5.3-flash", 0.15, 0.5, 1_000_000),
+      sizedModel("mimo-v2.6-flash", 0.14, 0.28, 1_048_576),
+      sizedModel("gpt-6-luna", 0.1, 0.5, 1_050_000),
+      sizedModel("deepseek-v4-pro", 0.66, 1.98, 1_000_000),
       sizedModel("mimo-v2.6-pro", 0.435, 0.87, 1_048_576),
       sizedModel("minimax-m3.1-flash", 0.15, 0.6, 1_000_000),
     ]
@@ -896,8 +875,7 @@ describe("pool size and cost helpers", () => {
     expect(parseTrainingConsent("nope")).toBeUndefined()
   })
 
-  test("run cost prefers the observed session cost, then cache-adjusted token cost", () => {
-    expect(poolRunCost(sizedModel("observed", 1, 2, 1_000_000, 0.01))).toBe(0.01)
+  test("run cost uses the cache-adjusted token cost", () => {
     expect(poolRunCost(sizedModel("listed", 1, 2, 1_000_000))).toBe(3)
     const cached = { providerID: "opencode", modelID: "cached", inputCost: 1, outputCost: 2, cacheReadCost: 0.1, cacheRatio: 0.9 }
     expect(effectiveInputPrice(cached)).toBeCloseTo(0.19)

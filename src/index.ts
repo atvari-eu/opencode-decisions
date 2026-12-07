@@ -208,7 +208,6 @@ import {
   parseLeaderboard,
   parseLeaderboardPages,
   parseModelBenchmarks,
-  parseSessionCost,
   parseTokenCost,
   poolAlias,
   usageRanks,
@@ -491,9 +490,10 @@ function resolveEndpoint(): string {
 // OpenCode Go decision models (the Go models endpoint's type=decision rows),
 // and every other provider with decision models that has a credential set up
 // in OpenCode (DECISION_TARGETS). A picker ref "<provider>/<id>" resolves to
-// that provider's System One route and key chain (see targetFor); bare ids
-// keep meaning the resolved deployment.
+// that provider's System One route and key chain (see targetFor), except for
+// the deployment's own prefix; bare ids keep meaning the resolved deployment.
 let GO_DECISIONS: string[] = []
+let GO_DECISION_NAMES: Record<string, string> = {}
 let GO_DECISION_API: string | undefined = undefined
 
 async function loadGoDecisions(): Promise<void> {
@@ -502,10 +502,12 @@ async function loadGoDecisions(): Promise<void> {
     if (!response.ok) throw new Error(`opencode.ai answered ${response.status}`)
     const parsed = parseGoDecisionModels(await response.json())
     GO_DECISIONS = parsed.models
+    GO_DECISION_NAMES = parsed.names ?? {}
     GO_DECISION_API = parsed.api
     console.log(`[jev] discovery: Go decision models live (${GO_DECISIONS.length})`)
   } catch (err) {
     GO_DECISIONS = []
+    GO_DECISION_NAMES = {}
     GO_DECISION_API = undefined
     console.log(
       `[jev] discovery: Go decision models unavailable (${String((err as Error)?.message ?? err)}) - no opencode-go picker entries`,
@@ -517,6 +519,8 @@ interface DecisionTarget {
   endpoint: string
   chain: CredentialChain
   models: string[]
+  name?: string
+  names?: Record<string, string>
 }
 
 /** Providers with decision models and a credential set up in OpenCode, keyed
@@ -539,7 +543,8 @@ async function discoverDecisionProviders(): Promise<void> {
           ? systemoneRoute(GO_DECISION_API)
           : undefined
         : decisionEndpointFor(id) ?? (id === "opencode" ? CONSOLE_SYSTEMONE : undefined)
-    const models = id === "opencode-go" ? GO_DECISIONS : (DECISION_INDEX[id]?.models ?? [])
+    const catalogEntry = DECISION_INDEX[id]
+    const models = id === "opencode-go" ? GO_DECISIONS : (catalogEntry?.models ?? [])
     if (!endpoint || models.length === 0) continue
     const chain = credentialChain(
       consoleProvider ? { kind: "console", id: id as "opencode" | "opencode-go" } : { kind: "host", id },
@@ -550,7 +555,16 @@ async function discoverDecisionProviders(): Promise<void> {
     } catch {
       cred = undefined
     }
-    if (cred) found.set(id, { endpoint, chain, models })
+    if (cred) {
+      const names = id === "opencode-go" ? GO_DECISION_NAMES : catalogEntry?.names
+      found.set(id, {
+        endpoint,
+        chain,
+        models,
+        ...(catalogEntry?.name ? { name: catalogEntry.name } : {}),
+        ...(names && Object.keys(names).length > 0 ? { names } : {}),
+      })
+    }
   }
   LAST_AUTH = savedAuth
   DECISION_TARGETS = found
@@ -565,13 +579,18 @@ interface JudgeTarget {
   chain: CredentialChain
 }
 
-/** The deployment a model ref judges on: a "<provider>/<id>" ref naming a
- * discovered provider judges on that provider's route with its own key chain;
- * a bare id targets the resolved deployment. Under JEV_ENDPOINT every ref
- * keeps the override and fails closed at the endpoint's own model diagnostic. */
+/** The deployment a model ref judges on: the deployment's own "<provider>/<id>"
+ * refs (and bare ids from older pins or a custom "models" option) target the
+ * resolved deployment; refs naming another discovered provider use that
+ * provider's route and key chain. Under JEV_ENDPOINT every ref keeps the
+ * override and fails closed at the endpoint's own model diagnostic. */
 function targetFor(ref: string): JudgeTarget {
   const slash = ref.indexOf("/")
-  const provider = slash > 0 ? DECISION_TARGETS.get(ref.slice(0, slash)) : undefined
+  const prefix = slash > 0 ? ref.slice(0, slash) : ""
+  if (!process.env.JEV_ENDPOINT && prefix === PICKER_OWN_PROVIDER) {
+    return { id: ref.slice(slash + 1), endpoint: RESOLVED_ENDPOINT, chain: RESOLVED_CHAIN }
+  }
+  const provider = prefix ? DECISION_TARGETS.get(prefix) : undefined
   if (provider && !process.env.JEV_ENDPOINT) {
     return { id: ref.slice(slash + 1), endpoint: provider.endpoint, chain: provider.chain }
   }
@@ -600,6 +619,9 @@ let OPTIONS_GO_PLAN: GoPlan = "go"
 let OPTIONS_POOL_PROVIDER: "opencode" | "opencode-go" | undefined = undefined
 let RESOLVED_ENDPOINT: string | undefined = CONSOLE_ENDPOINT
 let RESOLVED_CHAIN: CredentialChain = credentialChain(undefined)
+/** Provider prefix given to the deployment's own picker refs. Those refs
+ * keep targeting the resolved deployment, not a second provider route. */
+let PICKER_OWN_PROVIDER = "opencode"
 // One-shot guard for post-boot re-resolution of a host id that missed plugin
 // setup (see lateResolveDeployment); concurrent callers share one inflight
 // attempt and its deployment ping.
@@ -1005,9 +1027,6 @@ async function fetchDecisionIndex(ctx: any): Promise<void> {
 const LEADERBOARD_URL = "https://opencode.ai/data/index.json"
 const LEADERBOARD_SNAPSHOT_KEY = "jev-leaderboard"
 let LEADERBOARD: string[] = []
-/** Observed per-session cost from the same body, keyed by `poolAlias` so a
- * leaderboard id and the catalog id resolve to one entry. */
-let LEADERBOARD_COSTS = new Map<string, number>()
 /** Measured token prices ("Token cost") and cache-hit shares ("Cache ratio")
  * from the same body, aliased the same way. */
 let LEADERBOARD_TOKEN_COSTS = new Map<string, TokenCost>()
@@ -1047,12 +1066,10 @@ async function loadLeaderboard(ctx: any): Promise<void> {
       const body = await response.json()
       const models = parseLeaderboard(body)
       if (models.length === 0) throw new Error("empty or unrecognized leaderboard")
-      const costs = parseSessionCost(body)
       const tokenCosts = parseTokenCost(body)
       const cacheRatios = parseCacheRatio(body)
       const pages = parseLeaderboardPages(body)
       LEADERBOARD = models
-      LEADERBOARD_COSTS = aliasIndex(costs)
       LEADERBOARD_TOKEN_COSTS = aliasIndex(tokenCosts)
       LEADERBOARD_CACHE = aliasIndex(cacheRatios)
       LEADERBOARD_RANKS = usageRanks(models)
@@ -1062,7 +1079,6 @@ async function loadLeaderboard(ctx: any): Promise<void> {
         await (ctx as any).storage?.set?.(LEADERBOARD_SNAPSHOT_KEY, {
           at: new Date().toISOString(),
           models,
-          costs,
           tokenCosts,
           cacheRatios,
           pages,
@@ -1080,10 +1096,6 @@ async function loadLeaderboard(ctx: any): Promise<void> {
           : []
         if (models.length > 0) {
           LEADERBOARD = models
-          LEADERBOARD_COSTS =
-            snapshot?.costs && typeof snapshot.costs === "object"
-              ? aliasIndex(snapshot.costs as Record<string, number>)
-              : new Map()
           LEADERBOARD_TOKEN_COSTS =
             snapshot?.tokenCosts && typeof snapshot.tokenCosts === "object"
               ? aliasIndex(snapshot.tokenCosts as Record<string, TokenCost>)
@@ -1370,7 +1382,6 @@ function consoleCatalogModels(models: Iterable<any>): PoolModel[] {
       outputCost: modelCost(info, "output"),
       cacheReadCost: modelCacheCost(info),
       contextTokens,
-      sessionCost: LEADERBOARD_COSTS.get(alias),
       tokenInputCost: tokenCost?.input,
       tokenOutputCost: tokenCost?.output,
       tokenCachedInputCost: tokenCost?.cachedInput,
@@ -2458,26 +2469,35 @@ export default Plugin.define({
           ? OPTIONS_PROVIDER.id
           : undefined
       : "opencode"
-    const ownCatalog = catalogId === "opencode-go" ? GO_DECISIONS : catalogId ? DECISION_INDEX[catalogId]?.models : undefined
+    const ownId = catalogId ?? "opencode"
+    const ownEntry = !catalogId || catalogId === "opencode-go" ? undefined : DECISION_INDEX[catalogId]
+    const ownCatalog = catalogId === "opencode-go" ? GO_DECISIONS : ownEntry?.models
+    const ownNames = catalogId === "opencode-go" ? GO_DECISION_NAMES : ownEntry?.names
     const PICK_MODELS = normalizePickerModels(o.models, ownCatalog)
-    // A custom "models" option stays one flat list. Otherwise the deployment's
-    // own models come first (bare ids), then every other configured provider's
-    // decision models as "<provider>/<id>" in their own section.
+    // A custom "models" option stays one flat list. Otherwise every candidate
+    // is a "<provider>/<id>" ref: the deployment's own models first, then the
+    // decision models of every other configured provider, each in its section.
     const groupPicker = !o.models
-    const ownGroup = PICKER_PROVIDER_LABELS[catalogId ?? ""] ?? catalogId
-    const PICK_ROWS: Array<{ id: string; group?: string }> = [
-      ...PICK_MODELS.map((id) => (groupPicker ? { id, group: ownGroup } : { id })),
-      ...(groupPicker
-        ? [...DECISION_TARGETS].flatMap(([provider, target]) =>
-            provider === catalogId
+    const ownGroup = PICKER_PROVIDER_LABELS[ownId] ?? ownEntry?.name ?? ownId
+    PICKER_OWN_PROVIDER = ownId
+    const PICK_ROWS: Array<{ id: string; group?: string; name?: string }> = groupPicker
+      ? [
+          ...PICK_MODELS.map((id) => ({
+            id: `${ownId}/${id}`,
+            group: ownGroup,
+            ...(ownNames?.[id] ? { name: ownNames[id] } : {}),
+          })),
+          ...[...DECISION_TARGETS].flatMap(([provider, target]) =>
+            provider === ownId
               ? []
               : target.models.map((id) => ({
                   id: `${provider}/${id}`,
-                  group: PICKER_PROVIDER_LABELS[provider] ?? provider,
+                  group: PICKER_PROVIDER_LABELS[provider] ?? target.name ?? provider,
+                  ...(target.names?.[id] ? { name: target.names[id] } : {}),
                 })),
-          )
-        : []),
-    ]
+          ),
+        ]
+      : PICK_MODELS.map((id) => ({ id }))
 
     const setModelPin = async (sessionID: string, modelID: string): Promise<JevSetResult> => {
       const sid = typeof sessionID === "string" ? sessionID.trim() : ""
