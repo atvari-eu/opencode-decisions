@@ -3914,15 +3914,41 @@ export default Plugin.define({
         // with the pure helpers in logic.ts.
         const pendingWaivers = new Map<string, EscalationWaiver>()
         const sessionGrants = new Map<string, number>()
+        const escalationDiag = (text: string): void => console.log(`[jev] escalation: ${text}`)
         const takeWaiver = (
           sessionID: string | undefined,
           action: string,
           resources: readonly string[],
         ): EscalationWaiver | undefined => {
-          if (!sessionID) return undefined
-          const waiver = pendingWaivers.get(sessionID)
-          if (!waiver || !escalationWaiverMatches(waiver, action, resources)) return undefined
+          const sid = typeof sessionID === "string" ? sessionID.trim() : ""
+          let waiver: EscalationWaiver | undefined
+          if (!sid) {
+            // Some hosts omit the session on a permission evaluation. There
+            // is only one pending request, so that sole waiver can still be
+            // consumed; with none or several, the deny stands.
+            if (pendingWaivers.size === 1) {
+              waiver = [...pendingWaivers.values()][0]
+              escalationDiag(`permission event has no sessionID - using the only pending waiver (${waiver!.action}, ${waiver!.hash.slice(0, 12)})`)
+            } else if (pendingWaivers.size > 1) {
+              escalationDiag("permission event has no sessionID and several waivers are pending - deny stands")
+            }
+          } else {
+            waiver = pendingWaivers.get(sid)
+            if (!waiver && pendingWaivers.size === 1) {
+              const only = [...pendingWaivers.values()][0]!
+              escalationDiag(`no waiver for event session (action=${action}, pending=${only.action}/${only.hash.slice(0, 12)})`)
+            }
+          }
+          if (!waiver) return undefined
+          if (!escalationWaiverMatches(waiver, action, resources)) {
+            const eventHash = escalationHash(action, resources[0] ?? "")
+            escalationDiag(
+              `waiver did not match (action=${action}, event=${eventHash.slice(0, 12)}, stored=${waiver.hash.slice(0, 12)}, converted=${waiver.converted === true})`,
+            )
+            return undefined
+          }
           waiver.converted = true
+          escalationDiag(`waiver consumed for ${action} (${waiver.hash.slice(0, 12)}) - holding at the operator prompt`)
           return waiver
         }
         // This process is the only writer (replies arrive here), so the
@@ -4111,6 +4137,7 @@ export default Plugin.define({
                     reason: redactText(reason).text,
                     at: Date.now(),
                   })
+                  escalationDiag(`waiver stored for ${action} (${hash.slice(0, 12)}) sessionID=${sessionID ? "yes" : "no"}`)
                   return {
                     content: `[jev] escalation stored for ${action} (${hash.slice(0, 12)}).${replaced ? " The previous pending request was replaced." : ""} Retry the denied action now - its next permission check is held at the operator's prompt with your reason. If it is denied again unchanged, the waiver was consumed or expired: call request_approval again.`,
                   }
@@ -4198,6 +4225,10 @@ export default Plugin.define({
                   // The agent escalated this exact denial: surface it at
                   // the operator's prompt with the agent's reason instead
                   // of dying silently.
+                  // The gate's default effect is deny; a waiver converts it
+                  // to a prompt. The host only publishes a question for an
+                  // ask effect, so never rely on the incoming effect here.
+                  event.effect = "ask"
                   event.message = escalationNote(waiver.reason, "secret-path gate")
                   annotate(event, "[jev] gate: secret path - escalated to you")
                   console.log(`[jev] approval: secret-path gate escalated ${action} at the agent's request`)
@@ -4336,6 +4367,9 @@ export default Plugin.define({
                     // The agent escalated this exact denial: surface it at
                     // the operator's prompt with the agent's reason instead
                     // of dying silently.
+                    // The gate's default effect is deny; the waiver's job is
+                    // to hold this request at the operator's prompt instead.
+                    event.effect = "ask"
                     event.message = escalationNote(waiver.reason, "approval gate")
                     annotate(event, "[jev] gate: potentially destructive or sensitive - escalated to you")
                     console.log(`[jev] approval: gate escalated ${action} at the agent's request`)

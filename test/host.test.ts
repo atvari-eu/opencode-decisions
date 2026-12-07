@@ -656,6 +656,35 @@ describe("agent-initiated escalation (approvals.escalation)", () => {
     expect(other.effect).toBe("deny")
   })
 
+  test("a permission event without a sessionID consumes the sole pending waiver", async () => {
+    const built = await buildEscalation()
+    const tool = built.tools.get("request_approval")
+    await tool.execute(
+      { action: "shell", resource: GATED, reason: "the fetch is the task; nothing else moves" },
+      { sessionID: "ses_missing" },
+    )
+    // Some hosts omit sessionID on the evaluate event. One pending waiver is
+    // unambiguous; the denial still converts to a prompt, never an allow.
+    const noSession: any = { effect: "ask", action: "shell", resources: [GATED] }
+    await built.hooks.get("permission:evaluate")!(noSession)
+    expect(noSession.effect).toBe("ask")
+    expect(noSession.message ?? "").toContain("escalated by agent (approval gate)")
+    expect(noSession.message ?? "").toContain("the fetch is the task")
+    // The fallback is one-shot: the spent waiver cannot convert a retry.
+    const again: any = { effect: "ask", action: "shell", resources: [GATED] }
+    await built.hooks.get("permission:evaluate")!(again)
+    expect(again.effect).toBe("deny")
+  })
+
+  test("no waiver leaves the gate denial in place with no escalation note", async () => {
+    const built = await buildEscalation()
+    const event: any = { effect: "ask", action: "shell", resources: [GATED], sessionID: "ses_none" }
+    await built.hooks.get("permission:evaluate")!(event)
+    expect(event.effect).toBe("deny")
+    expect(event.message ?? "").not.toContain("escalated by agent")
+    expect(event.message).toContain("approval gate")
+  })
+
   test("a waiver never matches a different resource; input is validated", async () => {
     const built = await buildEscalation()
     const tool = built.tools.get("request_approval")
