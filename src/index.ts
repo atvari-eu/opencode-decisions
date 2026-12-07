@@ -5218,7 +5218,10 @@ export default Plugin.define({
       }
       return undefined
     }
-    const subscribeIdle = async (handler: (sessionID: string) => Promise<void>, tag: string): Promise<boolean> => {
+    const subscribeIdle = async (
+      handler: (sessionID: string, event?: any) => Promise<void>,
+      tag: string,
+    ): Promise<boolean> => {
       const events: any = (ctx as any).event
       if (typeof events?.subscribe !== "function") {
         console.log(`[jev] ${tag}: event subscription unavailable on this OpenCode version - skipped`)
@@ -5234,7 +5237,7 @@ export default Plugin.define({
           if (stopped) return seen
           seen += 1
           const sessionID = idleSessionID(e)
-          if (sessionID) await handler(sessionID)
+          if (sessionID) await handler(sessionID, e)
         }
         return seen
       }
@@ -5294,7 +5297,7 @@ export default Plugin.define({
         try {
           await stream("session.idle", (e: any) => {
             const sessionID = idleSessionID(e)
-            if (sessionID) void handler(sessionID)
+            if (sessionID) void handler(sessionID, e)
           })
           return true
         } catch (err: any) {
@@ -5372,16 +5375,19 @@ export default Plugin.define({
     // -- resting reset: pull auto picks back to their resting point at turn end --
     //
     // Auto routing leaves the session parked on the last judged pick. When the
-    // turn ends (in v2 that is the terminal session.execution.* event -
-    // session.idle is not broadcast on the event stream), the plugin restores
-    // the resting point: the auto entry for sessions of the auto loop, or -
-    // for plain auto effort - the model's default variant, so the picker
-    // shows the base the user actually chose. Only plugin-made switches are
-    // touched: a manual pick sleeps through resets until the user returns to
-    // their resting point. Best effort: without a usable idle subscription
-    // the session stays on its last pick, and the next prompt does not
-    // re-route it either (routing only engages from an entry) - the
-    // prompt-time stranded check is what makes that state visible.
+    // turn ends the plugin restores the resting point: the auto entry for
+    // sessions of the auto loop, or - for plain auto effort - the model's
+    // default variant, so the picker shows the base the user actually chose.
+    // Only plugin-made switches are touched: a manual pick sleeps through
+    // resets until the user returns to their resting point. The host's
+    // experimental.idle hook is the preferred trigger: it runs just before
+    // the session goes idle and names background work still running, so a
+    // session waiting on its own subagent can stay off the dead pseudo-entry
+    // (a background-result wake uses the session's current model). Where that
+    // hook is absent, the terminal session.execution.* events still drive the
+    // reset. Best effort: without either, the session stays on its last pick,
+    // and the next prompt does not re-route it either (routing only engages
+    // from an entry) - the prompt-time stranded check makes that state visible.
     if (routeEntries.length > 0 || effortAlways || agentEffortAlways) {
       const restingInflight = new Set<string>()
       const resetResting = async (sessionID: string): Promise<void> => {
@@ -5468,7 +5474,52 @@ export default Plugin.define({
           restingInflight.delete(sessionID)
         }
       }
-      if (await subscribeIdle((sid) => resetResting(sid), "route-rest")) {
+      // A background result wakes a session with a plain model step: the
+      // prompt hook never runs, so a session resting on an auto entry would
+      // dispatch to its closed port (ECONNREFUSED). The host's idle hook is
+      // the one seat that sees this before the session goes idle and knows
+      // which jobs are still running: keep the session on its last real model
+      // until its own subagent/shell finishes, then re-park on the next idle.
+      let idleHookActive = false
+      try {
+        const registration = await (ctx as any).session.hook("experimental.idle", async (event: any) => {
+          const sid = String(event?.sessionID ?? "")
+          if (!sid) return
+          const background: any[] = Array.isArray(event?.background) ? event.background : []
+          const waiting = background.some(
+            (job) => job?.sessionID === sid && (job?.kind === "subagent" || job?.kind === "shell"),
+          )
+          if (waiting) {
+            try {
+              const rows = contextRows(await (ctx as any).session.context({ sessionID: sid }).catch(() => []))
+              await ensureOffEntry(sid, rows)
+            } catch (err: any) {
+              console.error(
+                `[jev] wake: could not leave the entry before background wake (${String(err?.message ?? err)})`,
+              )
+            }
+            return
+          }
+          await resetResting(sid)
+        })
+        if (typeof registration?.dispose === "function") {
+          idleHookActive = true
+          idleDisposers.push(() => void Promise.resolve(registration.dispose()).catch(() => {}))
+        }
+        console.log("[jev] route-rest: idle hook active (background-aware resting point)")
+      } catch (err: any) {
+        console.error(`[jev] route-rest: idle hook unavailable (${String(err?.message ?? err)}) - using execution events`)
+      }
+      if (
+        await subscribeIdle((sid, e) => {
+          // With the hook active, a successful turn already re-parked (or
+          // deliberately stayed off while its own background job ran). Only
+          // the terminal paths the hook skips need the event fallback.
+          const type = String(e?.type ?? e?.name ?? "")
+          if (idleHookActive && !/(failed|interrupted)$/.test(type)) return Promise.resolve()
+          return resetResting(sid)
+        }, "route-rest")
+      ) {
         console.log(`[jev] route-rest: idle reset active (${routeEntries.length > 0 ? "entry" : "default variant"} resting point)`)
       }
     }
