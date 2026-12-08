@@ -1,11 +1,36 @@
 import { describe, expect, mock, test } from "bun:test"
 import { jevModelTag } from "../src/logic"
-import { JEV_FAVORITES_STORE_KEY, JEV_MODEL_STORE_KEY, type JevFavoritesStore, type JevModelStore } from "../src/rpc"
+import {
+  JEV_FAVORITES_STORE_KEY,
+  JEV_MODEL_STORE_KEY,
+  JEV_RECENT_STORE_KEY,
+  type JevFavoritesStore,
+  type JevModelStore,
+  type JevRecentStore,
+} from "../src/rpc"
 
 // The TUI plugin setup dynamically imports the solid-JSX modules; stub them
 // so tests never touch a JSX transform. footer-jev-model doubles as the
 // picker's current-session source (sessionHolder).
 const sessionHolder = { current: undefined as string | undefined }
+// The live dialog is a JSX component; tests drive its controller instead of
+// rendering it. The pure row/label rules get their own unit tests.
+const customDialog = {
+  props: undefined as any,
+  pick: undefined as string | undefined,
+  reset: false,
+}
+mock.module("../src/models-dialog.tsx", () => ({
+  showModelsDialog: async (_context: any, props: any) => {
+    customDialog.props = props
+    if (customDialog.reset) {
+      customDialog.reset = false
+      await props.onReset()
+      return undefined
+    }
+    return customDialog.pick
+  },
+}))
 const noopModule = { default: { id: "stub", setup: async () => async () => {} } }
 mock.module("../src/audit-panel.tsx", () => noopModule)
 mock.module("../src/footer-marker.tsx", () => noopModule)
@@ -31,7 +56,7 @@ function flush(ms = 1): Promise<void> {
 
 // "off" (rpc:false) means "host without the rpc surface"; any other value
 // (an object parameter bag) means "rpc present".
-function makeContext(overrides: { rpc?: boolean | object; dialog?: boolean }) {
+function makeContext(overrides: { rpc?: boolean | object; dialog?: boolean; customDialog?: boolean }) {
   const toasts: ToastRow[] = []
   const stores = new Map<string, { value: JevModelStore; writes: number }>()
   const selectCalls: any[] = []
@@ -66,6 +91,15 @@ function makeContext(overrides: { rpc?: boolean | object; dialog?: boolean }) {
                 return pickValue
               },
               clear: () => dialogClears.push(1),
+              ...(overrides.customDialog
+                ? {
+                    show: (render: any, onClose: any) => {
+                      void render
+                      void onClose
+                    },
+                    set: () => {},
+                  }
+                : {}),
             },
           }
         : {}),
@@ -345,6 +379,44 @@ describe("/jev-models picker", () => {
     expect(harness.calls.reset).toEqual([{ sessionID: "s1" }])
     expect(harness.dialogClears.length).toBe(1)
     expect(harness.stores.get(JEV_MODEL_STORE_KEY)!.value.sessions?.["s1"]).toBe("")
+    await harness.context.cleanup()
+  })
+
+  test("the live dialog applies a pick and records it in Recent", async () => {
+    const harness = await setupCommand({ rpc: {}, dialog: true, customDialog: true })
+    sessionHolder.current = "s1"
+    harness.setDescribe({
+      base: "jev-b",
+      models: [
+        { id: "opencode-go/jev-a", name: "A", group: "OpenCode Go" },
+        { id: "opencode/jev-b", name: "B", group: "OpenCode" },
+      ],
+    })
+    customDialog.pick = "opencode/jev-b"
+    customDialog.reset = false
+    harness.command.run("")
+    await flush(2)
+    expect(customDialog.props.models.length).toBe(2)
+    expect(customDialog.props.current).toBe("opencode/jev-b")
+    expect(customDialog.props.canReset).toBe(false)
+    expect(harness.calls.set).toEqual([{ sessionID: "s1", model: "opencode/jev-b" }])
+    const recent = harness.stores.get(JEV_RECENT_STORE_KEY)!.value as JevRecentStore
+    expect(recent.ids).toEqual(["opencode/jev-b"])
+    customDialog.pick = undefined
+    await harness.context.cleanup()
+  })
+
+  test("the live dialog's reset clears the pin without a pick", async () => {
+    const harness = await setupCommand({ rpc: {}, dialog: true, customDialog: true })
+    sessionHolder.current = "s1"
+    harness.setDescribe({ base: "jev-1.13-free", pick: "jev-1.13", models: [{ id: "jev-1.13", name: "Jev" }] })
+    customDialog.reset = true
+    harness.command.run("")
+    await flush(2)
+    expect(customDialog.props.canReset).toBe(true)
+    expect(harness.calls.reset).toEqual([{ sessionID: "s1" }])
+    expect(harness.calls.set.length).toBe(0)
+    expect((harness.stores.get(JEV_MODEL_STORE_KEY)!.value as JevModelStore).sessions?.["s1"]).toBe("")
     await harness.context.cleanup()
   })
 

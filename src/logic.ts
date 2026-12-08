@@ -3981,6 +3981,131 @@ export function favoritesFirst<T extends { id: string }>(
   )
 }
 
+// ---------------------------------------------------------------------------
+// /jev-models dialog rows. Host-free: the TSX dialog renders these, and the
+// tests own the grouping/search rules without a renderer.
+// ---------------------------------------------------------------------------
+
+export interface PickerModelRef {
+  id: string
+  name?: string
+  group?: string
+  fault?: string
+}
+
+export type PickerRow =
+  | { readonly kind: "header"; readonly label: string }
+  | { readonly kind: "blank" }
+  | {
+      readonly kind: "model"
+      readonly id: string
+      readonly title: string
+      readonly group: string
+      readonly starred: boolean
+      readonly current: boolean
+      readonly fault?: string
+    }
+
+export function pickerTitleOf(model: PickerModelRef): string {
+  return typeof model.name === "string" && model.name.trim() !== "" ? model.name.trim() : model.id
+}
+
+/** Search is flat: no group headers or blank rows, and each hit keeps its
+ * provider label for an inline muted suffix. Order stays the picker's own. */
+export function pickerSearchHits(models: readonly PickerModelRef[], query: string): PickerModelRef[] {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return [...models]
+  return models.filter((model) =>
+    [pickerTitleOf(model), model.group ?? "", model.fault ?? "", model.id]
+      .join(" ")
+      .toLowerCase()
+      .includes(needle),
+  )
+}
+
+/** The dialog's display rows: Favorites, Recent, then one section per
+ * provider. A blank row separates sections (never before the first or after
+ * the last). Search replaces the whole thing with a flat hit list. */
+export function pickerRows(
+  models: readonly PickerModelRef[],
+  favorites: readonly string[],
+  recent: readonly string[],
+  current: string,
+  query = "",
+): PickerRow[] {
+  const searching = query.trim() !== ""
+  const source = searching ? pickerSearchHits(models, query) : models
+  const favSet = new Set(favorites)
+  const rows: PickerRow[] = []
+  const addModel = (model: PickerModelRef): void => {
+    rows.push({
+      kind: "model",
+      id: model.id,
+      title: pickerTitleOf(model),
+      group: typeof model.group === "string" && model.group.trim() !== "" ? model.group.trim() : "",
+      starred: favSet.has(model.id),
+      current: model.id === current,
+      ...(typeof model.fault === "string" && model.fault !== "" ? { fault: model.fault } : {}),
+    })
+  }
+  if (searching) {
+    // The native picker keeps favorites first even in its flat search view.
+    for (const model of favoritesFirst(source, favorites)) addModel(model)
+    return rows
+  }
+  const byID = new Map(models.map((model) => [model.id, model]))
+  const used = new Set<string>()
+  const addGroup = (label: string, ids: readonly string[]): void => {
+    if (ids.length === 0) return
+    if (rows.length > 0) rows.push({ kind: "blank" })
+    rows.push({ kind: "header", label })
+    for (const id of ids) {
+      const model = byID.get(id)
+      if (!model) continue
+      used.add(id)
+      addModel(model)
+    }
+  }
+  addGroup("Favorites", favorites.filter((id) => byID.has(id)))
+  addGroup(
+    "Recent",
+    recent.filter((id) => byID.has(id) && !favSet.has(id) && !used.has(id)),
+  )
+  const byProvider = new Map<string, string[]>()
+  for (const model of models) {
+    if (used.has(model.id)) continue
+    const group = model.group?.trim() || "Models"
+    const ids = byProvider.get(group) ?? []
+    ids.push(model.id)
+    byProvider.set(group, ids)
+  }
+  // The native picker puts OpenCode Go first, then OpenCode, other providers
+  // alphabetically, and Free last.
+  const providerRank = (label: string): number =>
+    label === "OpenCode Go" ? 0 : label === "OpenCode" ? 1 : label === "Free" ? 3 : 2
+  const groups = [...byProvider].sort(
+    (a, b) => providerRank(a[0]) - providerRank(b[0]) || a[0].localeCompare(b[0]),
+  )
+  for (const [label, ids] of groups) addGroup(label, ids)
+  return rows
+}
+
+/** The footer shortcut follows the highlighted row, not the dialog's open
+ * state: toggling it re-renders the label in the same open dialog. */
+export function pickerFavoriteLabel(id: string | undefined, favorites: readonly string[]): string {
+  return id && favorites.includes(id) ? "unfavorite" : "favorite"
+}
+
+/** Move through model rows only, skipping headers and separators. */
+export function pickerStep(rows: readonly PickerRow[], id: string | undefined, delta: number): string | undefined {
+  const ids = rows.filter((row): row is Extract<PickerRow, { kind: "model" }> => row.kind === "model").map((row) => row.id)
+  if (ids.length === 0) return undefined
+  const at = id ? ids.indexOf(id) : -1
+  if (at < 0) return delta >= 0 ? ids[0] : ids[ids.length - 1]
+  const next = Math.max(0, Math.min(ids.length - 1, at + delta))
+  return ids[next]
+}
+
 /** The reactive label store draft: the base chain model plus one entry per
  * session ("" means "checked, no pin"). Structurally the same shape the
  * picker writes and the footer marker reads over the label store. */

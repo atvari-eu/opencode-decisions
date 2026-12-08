@@ -35,7 +35,16 @@ import {
   type ToastEvent,
   type ToastLevel,
 } from "./logic"
-import { jevRpcClientOf, subscribeJevEvents, JEV_FAVORITES_STORE_KEY, JEV_MODEL_STORE_KEY, type JevFavoritesStore, type JevModelStore } from "./rpc"
+import {
+  jevRpcClientOf,
+  subscribeJevEvents,
+  JEV_FAVORITES_STORE_KEY,
+  JEV_MODEL_STORE_KEY,
+  JEV_RECENT_STORE_KEY,
+  type JevFavoritesStore,
+  type JevModelStore,
+  type JevRecentStore,
+} from "./rpc"
 import { AUDIT_STORE_KEY, appendAudit, auditEntryOf, type AuditEntry, type AuditKind } from "./audit"
 import { STATUS_STORE_KEY, type StatusStore } from "./status"
 // Static imports: the TUI loader compiles these TSX modules with its Solid
@@ -47,6 +56,7 @@ import auditPanel from "./audit-panel.tsx"
 import statusPanel, { statusRefresh } from "./status-panel.tsx"
 import footerMarker from "./footer-marker.tsx"
 import footerModel, { sessionHolder } from "./footer-jev-model.tsx"
+import { showModelsDialog } from "./models-dialog.tsx"
 
 interface ToastOptions {
   readonly title?: string
@@ -615,6 +625,11 @@ export default {
     const favoritesStore = context.storage.store(JEV_FAVORITES_STORE_KEY, {
       initial: { favorites: [] } as JevFavoritesStore,
     })
+    // The Recent section of the picker: the last few successful pins, newest
+    // first. Shared like favorites so every TUI instance sees the same order.
+    const recentStore = context.storage.store(JEV_RECENT_STORE_KEY, {
+      initial: { ids: [] } as JevRecentStore,
+    })
     // Mirrors the pin into the footer label store; "" marks "no pin, shows
     // the chain model" so the slot never has to re-ask the server for it.
     const writeLabel = (sessionID: string, model: string): void => {
@@ -636,6 +651,12 @@ export default {
         const res = await jev.set({ sessionID, model })
         if (res?.ok) {
           writeLabel(sessionID, model)
+          try {
+            recentStore[1]?.((draft: JevRecentStore) => {
+              const rest = (draft.ids ?? []).filter((id) => id !== model)
+              draft.ids = [model, ...rest].slice(0, 8)
+            })
+          } catch {}
           toastOf(`System One model for this session: ${jevModelTag(model)}`, "success")
         } else {
           toastOf(`${model}: ${res?.message ?? "unavailable - kept the previous model"}`, "error", 15_000)
@@ -685,7 +706,7 @@ export default {
           await applyPick(jev, sessionID, argTrim)
           return
         }
-        const dialog = (context as any).ui?.dialog as TuiContext["ui"]["dialog"]
+        const dialog: any = (context as any).ui?.dialog
         if (!dialog?.select) {
           toastOf("picker dialog unavailable - a newer OpenCode with the dialog select surface is needed to pick a model", "warning", 15_000)
           return
@@ -706,6 +727,30 @@ export default {
         const baseRef =
           models.find((m: any) => m.id === base)?.id ??
           (base ? models.find((m: any) => String(m.id).endsWith(`/${base}`))?.id : undefined)
+        // A custom dialog is the only surface that can change rows and the
+        // ctrl+f label while open. Hosts without dialog.show keep the static
+        // select below as a fallback.
+        if (typeof dialog?.show === "function") {
+          const theme: any = (context as any).theme
+          const picked = await showModelsDialog(context, {
+            models,
+            favoritesStore,
+            recentStore,
+            current: pick || baseRef,
+            canReset: !!pick,
+            tokens: {
+              muted: theme?.text?.muted,
+              selected: theme?.text?.formfield?.selected,
+              activeBackground: theme?.background?.action?.primary?.focused,
+              activeText: theme?.text?.action?.primary?.focused,
+            },
+            onReset: () => resetPin(jev, sessionID),
+            onToast: (message, variant) => toastOf(message, variant ?? "info"),
+          })
+          if (!picked || !models.some((m: any) => m.id === picked)) return
+          await applyPick(jev, sessionID, picked)
+          return
+        }
         // Favorites snapshot at open: like the built-in /models picker,
         // starring does not reorder the list until the dialog is reopened.
         const favoritesAtOpen = [...(favoritesStore[0]?.favorites ?? [])]

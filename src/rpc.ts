@@ -544,3 +544,12 @@ export interface JevFavoritesStore {
 }
 
 export const JEV_FAVORITES_STORE_KEY = "jev-model-favorites"
+
+// Recently pinned System One models, newest first (bounded by the picker).
+// Shared like the favorites list, so every TUI instance shows the same Recent
+// section and a pick made here appears there on the next open.
+export interface JevRecentStore {
+  ids?: string[]
+}
+
+export const JEV_RECENT_STORE_KEY = "jev-model-recent"
