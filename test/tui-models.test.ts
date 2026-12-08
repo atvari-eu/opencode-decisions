@@ -323,21 +323,24 @@ describe("/jev-models picker", () => {
       { title: "Alpha", value: "opencode/jev-a", category: "OpenCode" },
       { title: "Beta", value: "opencode/jev-b", category: "OpenCode" },
     ])
-    // the dialog's own search keeps the favorites-first order, and favorites
-    // carry the provider as muted text instead of a "(Favorite)" label
+    // the fallback search orders hits like the live dialog's fuzzy search
+    // (relevance, ties keep the option order), and favorites carry the
+    // provider as muted text instead of a "(Favorite)" label
     const hits = dialogInput.search("jev", dialogInput.options)
+    // relevance order over the deployment's models (ties keep model order),
+    // not the favorites-first grouped order
     expect(hits.map((o: any) => o.value)).toEqual([
-      "opencode-go/jev-c",
       "opencode/jev-a",
       "opencode/jev-b",
+      "opencode-go/jev-c",
     ])
     expect(hits[0]).toEqual({
-      title: "Gamma",
-      value: "opencode-go/jev-c",
+      title: "Alpha",
+      value: "opencode/jev-a",
       category: undefined,
-      description: "OpenCode Go",
-      footer: "*",
-      footerColor: "blue",
+      description: "OpenCode",
+      footer: undefined,
+      footerColor: undefined,
     })
     await harness.context.cleanup()
   })
@@ -426,7 +429,7 @@ describe("/jev-models picker", () => {
     harness.command.run("")
     await flush()
     expect(harness.toasts.at(-1)!.variant).toBe("warning")
-    expect(harness.toasts.at(-1)!.message).toContain("dialog select surface")
+    expect(harness.toasts.at(-1)!.message).toContain("dialog show or select surface")
     await harness.context.cleanup()
   })
 

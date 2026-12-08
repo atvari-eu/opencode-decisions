@@ -28,6 +28,7 @@ import {
   favoritesFirst,
   parseScreenNotice,
   parseToastFilters,
+  pickerSearchHits,
   screenEventItemOf,
   toggleFavoriteRef,
   toastVisible,
@@ -707,8 +708,10 @@ export default {
           return
         }
         const dialog: any = (context as any).ui?.dialog
-        if (!dialog?.select) {
-          toastOf("picker dialog unavailable - a newer OpenCode with the dialog select surface is needed to pick a model", "warning", 15_000)
+        // The live dialog needs only dialog.show; the static select is the
+        // fallback for hosts that expose select without it.
+        if (!dialog?.select && typeof dialog?.show !== "function") {
+          toastOf("picker dialog unavailable - a newer OpenCode with the dialog show or select surface is needed to pick a model", "warning", 15_000)
           return
         }
         const info = await jev.describe({ sessionID })
@@ -732,6 +735,10 @@ export default {
         // select below as a fallback.
         if (typeof dialog?.show === "function") {
           const theme: any = (context as any).theme
+          // The built-in picker resolves its colors from the dialog surface;
+          // fall back to generic tokens on hosts that don't expose it.
+          const surface: any =
+            typeof theme?.surface === "function" ? theme.surface("dialog") : undefined
           const picked = await showModelsDialog(context, {
             models,
             favoritesStore,
@@ -739,10 +746,11 @@ export default {
             current: pick || baseRef,
             canReset: !!pick,
             tokens: {
-              muted: theme?.text?.muted,
-              selected: theme?.text?.formfield?.selected,
-              activeBackground: theme?.background?.action?.primary?.focused,
-              activeText: theme?.text?.action?.primary?.focused,
+              muted: surface?.text?.muted ?? theme?.text?.muted,
+              selected: surface?.text?.formfield?.selected ?? theme?.text?.formfield?.selected,
+              text: surface?.text?.base ?? theme?.text?.base,
+              activeBackground: surface?.background?.action?.primary?.focused ?? theme?.background?.action?.primary?.focused,
+              activeText: surface?.text?.action?.primary?.focused ?? theme?.text?.action?.primary?.focused,
             },
             onReset: () => resetPin(jev, sessionID),
             onToast: (message, variant) => toastOf(message, variant ?? "info"),
@@ -817,26 +825,25 @@ export default {
           title: "System One model for this session",
           placeholder: "filter models (enter picks, ctrl+f favorites, ctrl+r resets)...",
           current: pick || baseRef,
-          // Own matching and order: favorites first, then the picker order;
-          // the default search would re-rank and bury them.
+          // Own matching, ordered like the live dialog's fuzzy search (the
+          // default search would re-rank and bury hits).
           search: (query: string, options: readonly any[]) => {
-            const needle = query.trim().toLowerCase()
+            const needle = query.trim()
             if (!needle) return options
-            const hits = options.filter((option) =>
-              `${option.title} ${option.category ?? ""} ${option.description ?? ""} ${option.value}`
-                .toLowerCase()
-                .includes(needle),
-            )
-            return hits.map((option) => {
-              const id = String(option.value)
-              const provider = providerOf.get(id) ?? ""
-              const fault = faultOf.get(id)
-              return {
-                ...option,
-                category: undefined,
-                description: [provider, fault ? `no: ${fault}` : ""].filter(Boolean).join(" · ") || undefined,
-              }
-            })
+            const byID = new Map(options.map((option: any) => [String(option.value), option]))
+            return pickerSearchHits(models, needle)
+              .map((model) => byID.get(model.id))
+              .filter(Boolean)
+              .map((option: any) => {
+                const id = String(option.value)
+                const provider = providerOf.get(id) ?? ""
+                const fault = faultOf.get(id)
+                return {
+                  ...option,
+                  category: undefined,
+                  description: [provider, fault ? `no: ${fault}` : ""].filter(Boolean).join(" · ") || undefined,
+                }
+              })
           },
           options: favoriteOptions.map((m: any) => {
             const provider = providerOf.get(m.id) ?? ""

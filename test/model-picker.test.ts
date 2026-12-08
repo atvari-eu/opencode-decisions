@@ -40,7 +40,7 @@ describe("/jev-models dialog rows", () => {
     expect(ids).toEqual(["opencode/beta", "opencode/zeta", "opencode-go/alpha", "local/delta", "custom/free"])
   })
 
-  test("search flattens the groups and keeps the provider label on each hit", () => {
+  test("search is flat, fuzzy and relevance-ordered like the native picker", () => {
     const rows = pickerRows(models, ["opencode/beta"], [], "opencode/beta", "opencode")
     expect(rows.some((row) => row.kind === "header" || row.kind === "blank")).toBe(false)
     expect(rows.map((row) => (row.kind === "model" ? `${row.id}|${row.group}|${row.starred}` : ""))).toEqual([
@@ -48,8 +48,34 @@ describe("/jev-models dialog rows", () => {
       "opencode/zeta|OpenCode|false",
       "opencode-go/alpha|OpenCode Go|false",
     ])
-    expect(pickerSearchHits(models, "ACME")).toEqual([{ id: "local/delta", name: "Delta", group: "Acme" }])
+    // fuzzy: an approximate needle still matches, an empty one lists all
+    expect(pickerSearchHits(models, "beta").map((model) => model.id)).toContain("opencode/beta")
+    expect(pickerSearchHits(models, "").length).toBe(5)
+    // the exact model name outranks a worse match under the title*2 weighting
+    const alpha = pickerSearchHits(models, "alpha")
+    expect(alpha[0]?.id).toBe("opencode-go/alpha")
     expect(pickerRows(models, [], [], "", "no such model")).toEqual([])
+  })
+
+  test("search returns every hit and weights the display title", () => {
+    // fuzzysort otherwise caps at its default limit of 10 hits
+    const many: PickerModelRef[] = Array.from({ length: 15 }, (_, i) => ({
+      id: `p/m-${i}`,
+      name: `Model ${i}`,
+      group: "G",
+    }))
+    expect(pickerSearchHits(many, "model").length).toBe(15)
+    // a nameless model's display title falls back to its ref, so both hit the
+    // title weight (and the ref hit adds the id weight on top)
+    const mixed: PickerModelRef[] = [{ id: "p/plain" }, { id: "p/named", name: "Plain" }]
+    expect(pickerSearchHits(mixed, "plain").map((model) => model.id)).toEqual(["p/plain", "p/named"])
+    // relevance, not favorites: a favorited model loses a title tie to its
+    // order in the deployment's model list
+    const tied: PickerModelRef[] = [
+      { id: "p/a", name: "Apple" },
+      { id: "p/b", name: "Bravo" },
+    ]
+    expect(pickerSearchHits(tied, "p").map((model) => model.id)).toEqual(["p/a", "p/b"])
   })
 
   test("the favorite shortcut label follows the highlighted row", () => {
@@ -58,10 +84,12 @@ describe("/jev-models dialog rows", () => {
     expect(pickerFavoriteLabel(undefined, [])).toBe("favorite")
   })
 
-  test("navigation skips headers and blank rows", () => {
+  test("navigation skips headers, blank rows and wraps at the ends", () => {
     const rows = pickerRows(models, ["opencode/beta"], ["opencode-go/alpha"], "opencode/beta")
     expect(pickerStep(rows, "opencode/beta", 1)).toBe("opencode-go/alpha")
     expect(pickerStep(rows, "opencode-go/alpha", -1)).toBe("opencode/beta")
     expect(pickerStep(rows, undefined, -1)).toBe("custom/free")
+    expect(pickerStep(rows, "custom/free", 1)).toBe("opencode/beta")
+    expect(pickerStep(rows, "opencode/beta", -1)).toBe("custom/free")
   })
 })

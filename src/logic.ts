@@ -1,11 +1,13 @@
 // Pure decision helpers for the jev plugin's newer features.
 //
 // Everything here is importable from tests without a plugin host or a Jev
-// endpoint: only node builtins, no side effects, no @opencode/plugin import.
+// endpoint: only node builtins and the fuzzysort dep, no side effects, no
+// @opencode/plugin import.
 // src/index.ts wires these into hooks, tools and commands; src/find.ts builds
 // the search cascade on top of them.
 
 import { createHash } from "node:crypto"
+import fuzzysort from "fuzzysort"
 
 // ---------------------------------------------------------------------------
 // Idle auto-compaction trigger options (compaction.auto)
@@ -4011,16 +4013,27 @@ export function pickerTitleOf(model: PickerModelRef): string {
 }
 
 /** Search is flat: no group headers or blank rows, and each hit keeps its
- * provider label for an inline muted suffix. Order stays the picker's own. */
+ * provider label for an inline muted suffix. Matching mirrors the host's
+ * built-in picker fuzzysort config: the title weighs double, then the
+ * provider group and the ref, with fuzzysort's default threshold. The title
+ * key is the display title (falls back to the ref for nameless models), and
+ * `limit: 0` keeps every hit visible (fuzzysort otherwise caps at 10). */
 export function pickerSearchHits(models: readonly PickerModelRef[], query: string): PickerModelRef[] {
-  const needle = query.trim().toLowerCase()
+  const needle = query.trim()
   if (!needle) return [...models]
-  return models.filter((model) =>
-    [pickerTitleOf(model), model.group ?? "", model.fault ?? "", model.id]
-      .join(" ")
-      .toLowerCase()
-      .includes(needle),
-  )
+  const targets = models.map((model) => ({
+    model,
+    title: pickerTitleOf(model),
+    group: model.group ?? "",
+    id: model.id,
+  }))
+  return fuzzysort
+    .go(needle, targets, {
+      keys: ["title", "group", "id"],
+      scoreFn: (result) => (result[0]?.score ?? 0) * 2 + (result[1]?.score ?? 0) + (result[2]?.score ?? 0),
+      limit: 0,
+    })
+    .map((result) => result.obj.model)
 }
 
 /** The dialog's display rows: Favorites, Recent, then one section per
@@ -4049,8 +4062,8 @@ export function pickerRows(
     })
   }
   if (searching) {
-    // The native picker keeps favorites first even in its flat search view.
-    for (const model of favoritesFirst(source, favorites)) addModel(model)
+    // Relevance order, like the native picker's flat search view.
+    for (const model of source) addModel(model)
     return rows
   }
   const byID = new Map(models.map((model) => [model.id, model]))
@@ -4102,7 +4115,7 @@ export function pickerStep(rows: readonly PickerRow[], id: string | undefined, d
   if (ids.length === 0) return undefined
   const at = id ? ids.indexOf(id) : -1
   if (at < 0) return delta >= 0 ? ids[0] : ids[ids.length - 1]
-  const next = Math.max(0, Math.min(ids.length - 1, at + delta))
+  const next = (((at + delta) % ids.length) + ids.length) % ids.length
   return ids[next]
 }
 

@@ -12,7 +12,8 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "@opencode/plugin": "latest"
+    "@opencode/plugin": "latest",
+    "fuzzysort": "^4.0.2"
   },
   "peerDependencies": {
     "@opentui/core": ">=0.6.6",

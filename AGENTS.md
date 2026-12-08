@@ -32,8 +32,9 @@ them here.
 - `src/index.ts` is the only file allowed to import `@opencode/plugin`: hooks,
   tools, commands, HTTP transport, credential chain, and module-level caches
   (e.g. `auth export` runs at most once per CLI integration per process).
-- `src/logic.ts` is host-free by contract: node builtins only, no side
-  effects, no plugin import, no endpoint access. Put new feature decision
+- `src/logic.ts` is host-free by contract: node builtins plus the pure
+  `fuzzysort` dependency only, no side effects, no plugin import, no endpoint
+  access. Put new feature decision
   logic here so tests stay host-independent; keep hooks thin.
 - `src/find.ts` / `src/compaction.ts` follow the same idea — cascade/host
   flows take injectable deps or export pure helpers ("FindDeps",
