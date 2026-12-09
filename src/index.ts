@@ -106,6 +106,7 @@ import {
   inlineScreenFailure,
   lookupPermission,
   normalizePickerModels,
+  PICKER_DEFAULT_MODELS,
   normalizeWorkspacePath,
   parseApprovalsPolicy,
   parseMinConfidence,
@@ -2772,6 +2773,14 @@ export default Plugin.define({
     // a custom "models" option adds flat refs on top instead of hiding them.
     // Config providers register after user-plugin setup, so discovery is
     // refreshed when the picker is described (see refreshDecisionTargets).
+    // Only list offline defaults whose deployment can actually be resolved;
+    // a Go ref with no Go target would appear in the picker then fail closed.
+    const offlinePickerDefaults = (): string[] =>
+      PICKER_DEFAULT_MODELS.filter((id) => {
+        const prefix = id.includes("/") ? id.slice(0, id.indexOf("/")) : ""
+        return prefix === "opencode" || DECISION_TARGETS.has(prefix)
+      })
+
     const pickerRows = (): Array<{ id: string; group?: string; name?: string }> => [
       ...[...DECISION_TARGETS].flatMap(([provider, target]) =>
         target.models.map((id) => ({
@@ -2780,7 +2789,9 @@ export default Plugin.define({
           ...(target.names?.[id] ? { name: target.names[id] } : {}),
         })),
       ),
-      ...normalizePickerModels(o.models, []).map((id) => ({ id })),
+      ...normalizePickerModels(o.models, DECISION_TARGETS.size === 0 ? offlinePickerDefaults() : []).map((id) => ({
+        id,
+      })),
     ]
 
     const setModelPin = async (sessionID: string, modelID: string): Promise<JevSetResult> => {
