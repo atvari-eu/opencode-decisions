@@ -2673,28 +2673,40 @@ export default Plugin.define({
             return { reply: await jevJudge(questions, state, signal, model, longContext), cached: false }
           }
           const target = targetFor(model)
-          const key = `judgment/${createHash("sha256")
-            .update(
-              JSON.stringify({
-                // A host-judged answer and a direct System One answer for the
-                // same model are different deployments: never share a cache
-                // entry between them.
-                transport: hostJudging() && !longContext ? "host" : "direct",
-                provider: target.providerID,
-                endpoint: target.endpoint,
-                model,
-                state,
-                questions: toQuestionMap(questions),
-                longContext: longContext || undefined,
-              }),
-            )
-            .digest("hex")}`
+          const keyFor = (transport: "host" | "direct") =>
+            `judgment/${createHash("sha256")
+              .update(
+                JSON.stringify({
+                  // A host-judged answer and a direct System One answer for the
+                  // same model are different deployments: never share a cache
+                  // entry between them.
+                  transport,
+                  provider: target.providerID,
+                  endpoint: target.endpoint,
+                  model,
+                  state,
+                  questions: toQuestionMap(questions),
+                  longContext: longContext || undefined,
+                }),
+              )
+              .digest("hex")}`
+          const predicted: "host" | "direct" = hostJudging() && !longContext ? "host" : "direct"
+          let key = keyFor(predicted)
           const hit = await (ctx as any).storage.get(key)
           if (hit && hit.answers && typeof hit.answers === "object") {
             JUDGMENT_CACHE_STATS.hits += 1
             return { reply: hit as JevReply, cached: true }
           }
           const reply = await jevJudge(questions, state, signal, model, longContext)
+          // A shape demotion mid-call means the answer came from the direct
+          // route even though the key was computed for the host. Do not store
+          // it under the wrong transport (a later reload would re-enable host
+          // judging and read a direct answer from a host key).
+          const actual: "host" | "direct" = hostJudging() && !longContext ? "host" : "direct"
+          if (actual !== predicted) {
+            await (ctx as any).storage.remove(key)
+            key = keyFor(actual)
+          }
           JUDGMENT_CACHE_STATS.misses += 1
           await (ctx as any).storage.set(key, reply)
           return { reply, cached: false }
