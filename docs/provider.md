@@ -1,6 +1,8 @@
 # Provider & credentials
 
-Judgments run on a System One deployment. Any model in the System One family works (`jev-1.13` and `jev-1.13-free` are the Console defaults). There is no `provider` plugin option any more: the model id carries the deployment.
+Judgments run on a decision-model deployment. On OpenCode 2.2.0+ the plugin delegates them to the host's `experimental.generate.decisions` API, which knows every decision model OpenCode serves and speaks its protocol (System One, OpenAI Decisions, Cloudflare Run, Google Decisions) using the host's own credentials. `/jev-models` lists those models from the host's decision-model registry; a model with no active host credential is still listed but fails closed when judged.
+
+There is no `provider` plugin option: the model id carries the deployment. On older hosts, or if a host response no longer matches the expected shape, the plugin permanently falls back to its own direct System One transport for that process: full refs resolve through the provider registry and bare ids use the Console route. A real judgment failure (refusal, credential rejection, provider error) never triggers that fallback.
 
 - **Full refs** (`<provider>/<id>`) are resolved through the live OpenCode provider registry. A provider declared in `opencode.json(c)` supplies `settings.baseURL`; the plugin joins it with `/systemone` (appended unless already present) and uses the models whose `type` is `decision`. Its `settings.apiKey` (optionally `"apiKey": "{env:VAR}"`) is the credential. Custom local deployments work this way with no plugin option to keep in sync:
 
@@ -59,7 +61,9 @@ Resolved per deployment from the provider id (the key is never logged or persist
 3. **The legacy auth store** (`~/.local/share/opencode/auth.json`) - V1 installs and hand-planted keys; the V2 CLI no longer updates it.
 
 - `JEV_MODEL` sets the default judgment model (`opencode/jev-1.13-free`); the plugin's `model` option wins over the env, the env over the default. `fallbacks` extends that default into an ordered chain.
-- A missing key or failed call never produces a "successful" judgment: screen marks `unavailable`, tools throw. Endpoint diagnostics surface as themselves: 401 = credential rejection, 402 = lack of funds, 403 = pairing or free-tier gate. The `fallbacks` chain never changes credentials, and there is no fallback chain between deployments. A local server that ignores authentication still needs a `settings.apiKey` value (any non-empty placeholder) for judged calls.
+- A missing key or failed call never produces a "successful" judgment: screen marks `unavailable`, tools throw.
+- **Long context**: the TypeSafe limit raise is a per-request header (`TypeSafe-Danger-Zone-Long-Context`), which the host decision API cannot send. Large judgments therefore use the direct System One transport when the model ref has a System One endpoint and a credential; a catalog-only model cannot serve a long-context judgment and fails closed. Operators who need long context on a host-delegated model can set that header globally in `opencode.json(c)` provider `headers`, at the cost of enabling it for every call.
+- Endpoint diagnostics surface as themselves: 401 = credential rejection, 402 = lack of funds, 403 = pairing or free-tier gate. The `fallbacks` chain never changes credentials, and there is no fallback chain between deployments. A local server that ignores authentication still needs a `settings.apiKey` value (any non-empty placeholder) for judged calls.
 
 ## Deployment verification & errors
 

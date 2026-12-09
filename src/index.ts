@@ -97,6 +97,8 @@ import {
   contextRows,
   DECISION_CATALOG_URL,
   deploymentFingerprint,
+  fromHostDecisionAnswers,
+  toHostDecisionQuestions,
   GO_LIMITS_URL,
   GO_PLANS,
   goAllowanceFactor,
@@ -504,7 +506,7 @@ async function loadGoDecisions(): Promise<void> {
 }
 
 interface DecisionTarget {
-  endpoint: string
+  endpoint?: string
   chain: CredentialChain
   models: string[]
   name?: string
@@ -565,11 +567,47 @@ async function discoverDecisionProviders(ctx: any, quiet = false): Promise<void>
       ...(target.names ? { names: target.names } : {}),
     })
   }
+  await discoverHostDecisionModels(ctx, found)
   DECISION_TARGETS = found
   if (!quiet) {
     console.log(
       `[jev] discovery: decision models from ${found.size} configured provider(s): ${[...found.keys()].join(", ") || "none"}`,
     )
+  }
+}
+
+/** On hosts with the decision API, the host's own decision-model catalog is
+ * the discovery source: it includes providers beyond the registry/catalog
+ * slice (System One, OpenAI Decisions, Cloudflare, Google protocols), so every
+ * model OpenCode can judge shows up in /jev-models. A failed read only keeps
+ * the other sources; no network or credentials are involved here. */
+async function discoverHostDecisionModels(ctx: any, found: Map<string, DecisionTarget>): Promise<void> {
+  if (!HOST_DECISIONS) return
+  try {
+    const listed = await (ctx as any)?.model?.list?.({ types: ["decision"] })
+    const rows = Array.isArray(listed?.data) ? listed.data : Array.isArray(listed) ? listed : []
+    for (const row of rows) {
+      if (!row || typeof row.providerID !== "string" || typeof row.id !== "string") continue
+      if (row.type !== undefined && row.type !== "decision") continue
+      const id = typeof row.modelID === "string" && row.modelID ? row.modelID : row.id
+      const existing = found.get(row.providerID)
+      if (existing) {
+        if (!existing.models.includes(id)) existing.models.push(id)
+        if (typeof row.name === "string") {
+          existing.names = { ...(existing.names ?? {}), [id]: row.name }
+        }
+      } else {
+        found.set(row.providerID, {
+          chain: credentialChain(row.providerID),
+          models: [id],
+          name: row.providerID,
+          ...(typeof row.name === "string" ? { names: { [id]: row.name } } : {}),
+        })
+      }
+    }
+  } catch {
+    // A host without this typed list (or a failed read) keeps the other
+    // discovery sources; judged calls still fail closed for unknown refs.
   }
 }
 
@@ -584,6 +622,8 @@ interface JudgeTarget {
   id: string
   endpoint: string | undefined
   chain: CredentialChain
+  /** The host's provider id, used by the host decision API. */
+  providerID?: string
   /** The provider the host's allowlist denies, when that is why no endpoint
    * resolved (the deployment provider or a decision-model provider). */
   deniedProvider?: string
@@ -597,9 +637,10 @@ function targetFor(ref: string): JudgeTarget {
   const prefix = slash > 0 ? ref.slice(0, slash) : ""
   const provider = prefix ? DECISION_TARGETS.get(prefix) : undefined
   if (provider) {
-    return { id: ref.slice(slash + 1), endpoint: provider.endpoint, chain: provider.chain }
+    const id = ref.slice(slash + 1)
+    return { id, endpoint: provider.endpoint, chain: provider.chain, providerID: prefix }
   }
-  return { id: ref, endpoint: RESOLVED_ENDPOINT, chain: RESOLVED_CHAIN }
+  return { id: ref, endpoint: RESOLVED_ENDPOINT, chain: RESOLVED_CHAIN, providerID: prefix || "opencode" }
 }
 
 // Options-set model wins over the env; both precede the baked default.
@@ -620,6 +661,40 @@ let OPTIONS_GO_PLAN: GoPlan = "go"
 let OPTIONS_POOL_PROVIDER: "opencode" | "opencode-go" | undefined = undefined
 let RESOLVED_ENDPOINT: string | undefined = CONSOLE_ENDPOINT
 let RESOLVED_CHAIN: CredentialChain = credentialChain()
+
+// OpenCode >= 2.2.0 can judge any registered decision model itself, across all
+// decision protocols (System One, OpenAI Decisions, Cloudflare Run, Google
+// Decisions). Prefer that path when the host exposes it; keep the direct
+// System One transport for long-context calls (the host API cannot carry the
+// TypeSafe-Danger-Zone-Long-Context header) and for older hosts. The handler
+// awaits plugin readiness, so the host API is only used after setup finishes.
+let HOST_DECISIONS: ((input: any) => Promise<any>) | undefined = undefined
+let HOST_DECISIONS_READY = false
+const hostJudging = (): boolean => HOST_DECISIONS_READY && typeof HOST_DECISIONS === "function"
+
+/** A contract mismatch is not a judgment: the host API is experimental and
+ * may change between releases. Those errors demote the host path for this
+ * process so judged calls fall through to this plugin's own System One logic.
+ * Provider/auth/model failures are deliberately not shape errors - they must
+ * stay fail-closed with the host's own diagnostic. */
+class HostDecisionApiShapeError extends Error {}
+
+const HOST_SHAPE_PATTERN =
+  /malformed response|unsupported answer type|duplicate answer|is not a function|not a function|unknown key|unknown property|unrecognized|unexpected (key|property|argument)|invalid arguments|validation error|cannot read propert/i
+
+function isHostShapeError(err: unknown): boolean {
+  if (err instanceof HostDecisionApiShapeError) return true
+  const message = String((err as Error)?.message ?? err)
+  return HOST_SHAPE_PATTERN.test(message) && !/credentials are unavailable/i.test(message)
+}
+
+function disableHostDecisions(reason: string): void {
+  if (!HOST_DECISIONS) return
+  console.log(`[jev] decision API: host response incompatible (${reason}) - using the direct System One route`)
+  HOST_DECISIONS = undefined
+  HOST_DECISIONS_READY = false
+}
+
 /** The host's provider allowlist (`enabled_providers` / `provider.use`) used by
  * auto routing and its pools. Null means undecidable (fail open); an unreadable
  * refresh keeps the last decidable set. Decision-model refs are not filtered:
@@ -667,7 +742,7 @@ function resolveModel(): string {
 function fingerprintOfModel(model: string): string {
   const target = targetFor(model)
   if (!target.endpoint) {
-    return deploymentFingerprint(`unresolved:opencode|${model}`, model)
+    return deploymentFingerprint(`host:${target.providerID ?? "opencode"}|${model}`, model)
   }
   return deploymentFingerprint(target.endpoint, model)
 }
@@ -887,6 +962,60 @@ async function jevJudgeInner(
   return json
 }
 
+/** Judge through the host's decision API. It resolves the ref's own protocol,
+ * credentials and answer types; we only translate the question and answer
+ * shapes. An `error` answer or a missing answer is a failure, never a guess. */
+async function hostJudge(
+  target: JudgeTarget,
+  questions: Question[],
+  state: unknown,
+  signal?: AbortSignal,
+): Promise<JevReply> {
+  if (!HOST_DECISIONS || !target.providerID) throw new Error(`jev: no host decision route for ${target.id}`)
+  if (signal?.aborted) throw new Error("jev: aborted")
+  const input =
+    typeof state === "string"
+      ? [{ type: "text" as const, text: state }]
+      : [{ type: "json" as const, value: state as any }]
+  const hostQuestions = toHostDecisionQuestions(questions)
+  let result: any
+  try {
+    result = await HOST_DECISIONS({
+      model: { providerID: target.providerID, id: target.id },
+      input,
+      questions: hostQuestions,
+    })
+  } catch (err) {
+    const message = String((err as Error)?.message ?? err)
+    if (/credentials are unavailable/i.test(message)) {
+      throw new Error(`jev: no credential - ${message}`)
+    }
+    if (isHostShapeError(err)) throw new HostDecisionApiShapeError(message)
+    throw err
+  }
+  if (signal?.aborted) throw new Error("jev: aborted")
+  if (!result || !Array.isArray(result.answers) || result.answers.length !== questions.length) {
+    throw new HostDecisionApiShapeError("answers do not match questions")
+  }
+  let answers: Record<string, any>
+  try {
+    answers = fromHostDecisionAnswers(result.answers)
+  } catch (err) {
+    const message = String((err as Error)?.message ?? err)
+    // A refused question is a real (fail-closed) judgment failure, not a
+    // broken API contract.
+    if (message.includes("jev: host answer error:")) throw new Error(message)
+    throw new HostDecisionApiShapeError(message)
+  }
+  const tokens = result.tokens
+  return {
+    answers,
+    ...(tokens?.input !== undefined || tokens?.output !== undefined
+      ? { usage: { input_tokens: tokens?.input, output_tokens: tokens?.output } }
+      : {}),
+  }
+}
+
 async function jevJudge(
   questions: Question[],
   state: unknown,
@@ -895,6 +1024,18 @@ async function jevJudge(
   longContext = false,
 ): Promise<JevReply> {
   const target = targetFor(model)
+  // Long-context calls need the TypeSafe danger-zone header, which the host
+  // decision API has no per-request field for: use the direct transport when
+  // this ref has a System One endpoint, and fail closed when it does not.
+  if (hostJudging() && !(longContext && target.endpoint)) {
+    try {
+      return await hostJudge(target, questions, state, signal)
+    } catch (err) {
+      if (!(err instanceof HostDecisionApiShapeError)) throw err
+      // The host API changed shape: demote it and retry on our own transport.
+      disableHostDecisions(err.message)
+    }
+  }
   if (!target.endpoint) throw new Error(`jev: no System One endpoint for ${model}`)
   return jevJudgeInner(
     target.endpoint,
@@ -1472,6 +1613,33 @@ async function checkDeployState(
   const model = requestedModel ?? resolveModel()
   const target = targetFor(model)
   const fingerprint = fingerprintOfModel(model)
+  // A host-only model has no direct System One endpoint: the host API is its
+  // route. During setup that API is not callable yet (it waits for plugin
+  // readiness), so verification moves to the first post-setup judged call.
+  if (HOST_DECISIONS !== undefined && !target.endpoint) {
+    if (!HOST_DECISIONS_READY) return { ok: true, fingerprint }
+    try {
+      await hostJudge(target, PING_QUESTIONS, PING_STATE)
+      return { ok: true, fingerprint }
+    } catch (err) {
+      if (err instanceof HostDecisionApiShapeError) {
+        disableHostDecisions(err.message)
+        // Fall through: a host-only model has no direct endpoint, so a shape
+        // break fails closed here while Console/registry refs keep working.
+      } else {
+        const message = String((err as Error)?.message ?? err)
+        const { kind, detail } = classifyJevFailure(message)
+        return {
+          ok: false,
+          fingerprint,
+          fault: {
+            ...deployFaultText(kind, { host: `host:${target.providerID ?? "opencode"}`, model, detail: detail || message }),
+            fingerprint,
+          },
+        }
+      }
+    }
+  }
   if (!target.endpoint) {
     return {
       ok: false,
@@ -1784,6 +1952,9 @@ export default Plugin.define({
     // A fresh host starts undecidable; a previous setup's allowlist must not
     // deny its providers before the first registry read.
     HOST_PROVIDER_GATE.enabled = null
+    const hostDecisions = (ctx as any)?.experimental?.generate?.decisions
+    HOST_DECISIONS = typeof hostDecisions === "function" ? (input: any) => hostDecisions(input) : undefined
+    HOST_DECISIONS_READY = false
     const modelOption = typeof o.model === "string" && o.model.trim() !== "" ? o.model.trim() : undefined
     if (modelOption) {
       OPTIONS_MODEL = modelOption
@@ -1922,6 +2093,9 @@ export default Plugin.define({
         }`,
       )
     }
+    // The host's decision handler waits for plugin readiness: only start
+    // delegating to it once setup has finished its own init work.
+    HOST_DECISIONS_READY = HOST_DECISIONS !== undefined
     const screenEnabled = o.screen?.enabled !== false
     const screenMode = parseScreenMode(o.screen?.mode)
     const screenAnnotation = parseScreenAnnotation(o.screen?.annotation)
@@ -2280,11 +2454,16 @@ export default Plugin.define({
           if (!cacheEnabled) {
             return { reply: await jevJudge(questions, state, signal, model, longContext), cached: false }
           }
-          const endpoint = targetFor(model).endpoint
+          const target = targetFor(model)
           const key = `judgment/${createHash("sha256")
             .update(
               JSON.stringify({
-                endpoint,
+                // A host-judged answer and a direct System One answer for the
+                // same model are different deployments: never share a cache
+                // entry between them.
+                transport: hostJudging() && !(longContext && target.endpoint) ? "host" : "direct",
+                provider: target.providerID,
+                endpoint: target.endpoint,
                 model,
                 state,
                 questions: toQuestionMap(questions),
@@ -2659,9 +2838,13 @@ export default Plugin.define({
                     ...(expires ? { expires } : {}),
                   }
                 : undefined
+              const statusTarget = targetFor(effective)
               return {
                 provider: effective.includes("/") ? effective.slice(0, effective.indexOf("/")) : "opencode",
-                endpoint: resolveEndpoint(),
+                endpoint:
+                  hostJudging() && !statusTarget.endpoint
+                    ? `host:${statusTarget.providerID ?? "opencode"}`
+                    : resolveEndpoint(),
                 model: resolveModel(),
                 ...(pick ? { pick } : {}),
                 catalog: DECISION_SOURCE ?? "unknown",

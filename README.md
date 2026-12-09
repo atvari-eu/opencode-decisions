@@ -24,7 +24,7 @@ Clean verdicts cost nothing: a passing screen, a delegated approval, or a likely
 - Access to a decision-model deployment; the plugin speaks the System One interface. With the default Console endpoint, credentials resolve per call from your `opencode auth login` session, then the legacy auth store. Other deployments resolve from full `<provider>/<id>` refs through your OpenCode provider config, which also passes the credential (`settings.apiKey`). Paid models bill the responsible deployment's account (402 on empty funds; a configured fallback model on the same deployment may still be tried).
 - No specific model provider is required; the plugin only adds tools and guards around your existing setup.
 
-The deployment is ping-verified at plugin start, and a fault that leaves no usable judgment model (chain primary and fallbacks alike) fails every judged feature closed. Every provider configured in OpenCode with `type: "decision"` models is offered in `/jev-models`; the routing allowlist does not filter that picker. Details: [Provider & credentials](docs/provider.md).
+The deployment is ping-verified at plugin start, and a fault that leaves no usable judgment model (chain primary and fallbacks alike) fails every judged feature closed. Every decision model OpenCode registers is offered in `/jev-models`; the routing allowlist does not filter that picker. On OpenCode 2.2.0+ judgments go through the host's decision API (all decision protocols), with a per-process fallback to the plugin's own System One transport if the host API's shape changes. Details: [Provider & credentials](docs/provider.md).
 
 ## Install
 

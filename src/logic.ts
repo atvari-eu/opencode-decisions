@@ -166,7 +166,106 @@ export interface QuestionLike {
   id: string
   type: string
   instructions: string
-  criteria?: Record<string, string>
+  criteria?: Record<string, string> | string[]
+}
+
+/** Translate this plugin's question shape to the OpenCode host decision API.
+ * `noul` is the host's `predicate`; choice criteria (value -> description) and
+ * score criteria (ordered labels) become arrays. Anything the public host
+ * schema cannot carry fails closed rather than being silently dropped. */
+export function toHostDecisionQuestions(questions: readonly QuestionLike[]): any[] {
+  return questions.map((q) => {
+    if (q.type === "noul") {
+      if (q.criteria !== undefined) {
+        throw new Error(`jev: host decision API cannot carry criteria on noul question "${q.id}"`)
+      }
+      return { type: "predicate", name: q.id, instructions: q.instructions }
+    }
+    if (q.type === "choice") {
+      const criteria = q.criteria
+      if (!criteria || Array.isArray(criteria) || Object.keys(criteria).length === 0) {
+        throw new Error(`jev: choice question "${q.id}" needs a non-empty criteria map`)
+      }
+      return {
+        type: "choice",
+        name: q.id,
+        instructions: q.instructions,
+        choices: Object.entries(criteria).map(([value, description]) => ({ value, description })),
+      }
+    }
+    if (q.type === "score") {
+      const criteria = q.criteria
+      if (!Array.isArray(criteria) || criteria.length === 0 || criteria.some((s) => typeof s !== "string")) {
+        throw new Error(`jev: score question "${q.id}" needs an ordered criteria list of labels`)
+      }
+      return {
+        type: "score",
+        name: q.id,
+        instructions: q.instructions,
+        levels: criteria.map((label) => ({ label })),
+      }
+    }
+    throw new Error(`jev: unsupported question type "${q.type}" for the host decision API`)
+  })
+}
+
+/** Translate the host's ordered answers back to the name-keyed JevReply map.
+ * Refusals and unknown answer types are failures, never probabilities. */
+export function fromHostDecisionAnswers(answers: unknown): Record<string, any> {
+  if (!Array.isArray(answers)) throw new Error("jev: malformed response (no answers)")
+  const out: Record<string, any> = {}
+  for (const answer of answers) {
+    if (!answer || typeof answer !== "object") throw new Error("jev: malformed response (answer entry)")
+    const item = answer as Record<string, any>
+    if (typeof item.name !== "string" || item.name === "") throw new Error("jev: malformed response (answer name)")
+    if (Object.hasOwn(out, item.name)) throw new Error(`jev: duplicate answer for "${item.name}"`)
+    if (item.type === "error") {
+      throw new Error(
+        `jev: host answer error: ${String(item.reason ?? "decision error")} - ${String(item.message ?? "the host refused this question")}`,
+      )
+    }
+    if (item.type === "predicate") {
+      if (typeof item.probability !== "number") throw new Error(`jev: malformed probability for "${item.name}"`)
+      out[item.name] = { type: "noul", noul: item.probability }
+      continue
+    }
+    if (item.type === "choice") {
+      if (typeof item.choice === "undefined") throw new Error(`jev: malformed choice for "${item.name}"`)
+      const probabilities: Record<string, number> = {}
+      for (const entry of Array.isArray(item.probabilities ?? []) ? item.probabilities : []) {
+        if (entry && typeof entry.value === "string" && typeof entry.probability === "number") {
+          probabilities[entry.value] = entry.probability
+        }
+      }
+      out[item.name] = {
+        type: "choice",
+        choice: item.choice,
+        probabilities,
+        confidence: item.confidence,
+      }
+      continue
+    }
+    if (item.type === "score") {
+      out[item.name] = {
+        type: "score",
+        score: item.score,
+        probabilities: Object.fromEntries(
+          (Array.isArray(item.probabilities ?? []) ? item.probabilities : [])
+            .filter((entry: any) => entry && typeof entry.value === "number" && typeof entry.probability === "number")
+            .map((entry: any) => [String(entry.value), entry.probability]),
+        ),
+        confidence: item.confidence,
+        legend: Object.fromEntries(
+          (Array.isArray(item.probabilities ?? []) ? item.probabilities : [])
+            .filter((entry: any) => entry && typeof entry.label === "string")
+            .map((entry: any) => [String(entry.value), entry.label]),
+        ),
+      }
+      continue
+    }
+    throw new Error(`jev: unsupported answer type "${String(item.type)}" from the host decision API`)
+  }
+  return out
 }
 
 // ---------------------------------------------------------------------------

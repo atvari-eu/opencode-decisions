@@ -986,6 +986,30 @@ own `settings.apiKey` (`{env:VAR}` templates resolved) and it outranks the
 shared stores. The routing allowlist still gates
 auto pools, but never filters decision models in `/jev-models`.
 
+## Host decision API: one judge for every decision protocol
+
+Direct System One posting cannot cover the decision-model catalog: models.dev
+names at least four wire families (System One `/systemone`, OpenAI Decisions
+`/decisions`, Cloudflare Run's `{model, input}` envelope and Google
+Decisions), and the host's own AI runtime already has an adapter for each.
+OpenCode 2.2.0+ therefore becomes the primary judge:
+`ctx.experimental.generate.decisions` takes a split ref, resolves the model
+and credential host-side, and returns typed answers in question order. The
+plugin only translates `noul`/`choice`/`score` into predicate/choice/score
+questions and the answers back, and lists `/jev-models` from
+`model.list({ types: ["decision"] })` so catalog-only providers appear too.
+
+The handler awaits plugin readiness, so it cannot be called from `setup`:
+the init ping stays on the direct route and a host-only ref is verified on
+the first judged call. Long-context judgements need the TypeSafe
+danger-zone header, which the public host schema cannot carry, so they use
+the direct route when the ref has a System One endpoint and otherwise fail
+closed. Because the API is experimental, a shape/validation failure or a
+changed answer format demotes it for the process and all judged calls fall
+through to the plugin's original System One logic; refusals, credential
+rejections and provider errors stay fail-closed with their own diagnostics.
+The direct path remains the fallback on older hosts.
+
 ## Decision-model discovery: the models.dev catalog slice, not static lists
 
 The picker opened with a two-id constant (the long-established Console

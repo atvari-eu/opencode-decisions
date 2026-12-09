@@ -170,13 +170,25 @@ them here.
 - The end-user CLI binary may be `opencode2` (localhost wrapper) rather than
   `opencode`; the credential loader tries `OPENCODE_BIN` → `opencode` →
   `opencode2` in that order. Keep that fallback list intact.
-- There is no `provider` plugin option and no `JEV_ENDPOINT`. A full
-  `<provider>/<id>` ref resolves through the live
-  OpenCode provider registry (`provider.list` → `settings.baseURL` +
-  `/systemone` suffix), and bare ids use the Console System One route.
-  Decision models are the registry models typed `decision`, including
-  custom providers; every configured provider is offered in `/jev-models`
-  and the routing allowlist never filters that picker. Discovery is
+- On OpenCode 2.2.0+ judged calls go through `ctx.experimental.generate.decisions`
+  (host credentials and all decision protocols), and `/jev-models` lists the
+  host's decision-model registry via `model.list({ types: ["decision"] })`.
+  The handler awaits plugin readiness, so never call it from `setup`; the init
+  ping stays on the direct route and verification of host-only refs moves to
+  the first judged call. Map noul→predicate, choice criteria→choices and
+  score criteria→levels; refusals and non-matching answers fail closed.
+  A shape/validation error from the host (or a changed answer format)
+  permanently demotes the host path for that process and falls through to the
+  plugin's System One transport; real provider/auth/model errors must NOT
+  trigger that fallback. Long-context calls cannot send
+  `TypeSafe-Danger-Zone-Long-Context` through the host API, so they use the
+  direct route when the ref has a System One endpoint, else fail closed.
+- Without that host API (or after demotion), a full `<provider>/<id>` ref
+  resolves through the live OpenCode provider registry (`provider.list` →
+  `settings.baseURL` + `/systemone` suffix), and bare ids use the Console
+  System One route. Decision models are the registry models typed `decision`,
+  including custom providers; every configured provider is offered in
+  `/jev-models` and the routing allowlist never filters that picker. Discovery is
   re-read on picker/judged paths because config providers register after
   user plugin setup. Credential chains derive from the ref's provider id:
   the registry-passed `settings.apiKey` (`{env:VAR}` templates resolved)
