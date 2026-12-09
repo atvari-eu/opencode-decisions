@@ -22,7 +22,7 @@ Output: `junk` and `injection` probabilities, a `verdict` (`pass` / `flagged` / 
 
 ## Cache
 
-Replies for identical (endpoint, model, state, questions) are served from durable plugin storage; only answers are persisted, never the state text.
+Replies for identical (transport, provider, endpoint, model, state, questions, long-context flag) are served from durable plugin storage; host-judged and direct System One answers never share an entry. Only answers are persisted, never the state text.
 
 ## Commands
 

@@ -1008,8 +1008,9 @@ questions and the answers back, and lists `/jev-models` from
 `model.list({ types: ["decision"] })` so catalog-only providers appear too.
 
 The handler awaits plugin readiness, so it cannot be called from `setup`:
-the init ping stays on the direct route and a host-only ref is verified on
-the first judged call. Long-context judgements need the TypeSafe
+setup's direct ping is not authoritative for a host-served ref, whose verdict
+is deferred and verified on the first judged call using the host transport
+judgments actually take. Long-context judgements need the TypeSafe
 danger-zone header, which the public host schema cannot carry, so they use
 the direct route when the ref has a System One endpoint and otherwise fail
 closed. Because the API is experimental, a shape/validation failure or a
@@ -1048,24 +1049,21 @@ provider registry before the catalog is consulted at all, and the late
 boot-resolution retry keeps that order.
 
 That registry is also the host's `enabled_providers` / `provider.use` policy
-surface: a denied provider is removed or marked `activation: "disabled"`, while
-the decision catalog and credential stores still name it. Decision models now
-share the gate routing already uses. Deployment resolution refuses a denied id
-before resolving an endpoint for it, the picker drops its rows whenever they
-are read, and a pin that predates the policy resolves to an endpoint-less
-target, so the judged call fails closed instead of judging on a provider the
-session does not serve. Decision call sites refresh the gate themselves: the
-registry is empty during user-plugin setup and can become decidable later, and
-routing may be disabled. An empty registry, one without `activation`, or a
-failed read decides nothing (fail open; a failed read keeps the last decidable
-set).
+surface, but the gate applies to chat routing only. Decision models are not
+filtered by it: a provider the session disables for chat still has its decision
+models offered in `/jev-models` and judged through its own ref, so a policy
+change cannot silently drop a pin or a configured judgment deployment. The
+registry is still re-read on picker and judged paths because config providers
+register after user-plugin setup, and a failed read keeps the targets already
+discovered rather than erasing a valid pin.
 
 Fetch discipline: once per process at init with a 10s timeout, mirrored
 into plugin storage; a failed fetch serves the storage snapshot (any age,
 because every candidate and endpoint is ping-verified before a judged call
 rides it - a stale catalog can only ever produce a verified-failed pick,
 never a silently wrong one), and zero sources leave the picker on its
-minimal offline default while console endpoints fall to the baked route.
+minimal offline default (only entries whose deployment can be resolved) while
+Console endpoints fall to the baked route.
 Ingest is guarded on two axes: records must carry the explicit
 `type:"decision"` marker (a slice that ever mixes cannot leak a chat model
 into the picker), and the parser only reads the wrapped provider/model

@@ -45,7 +45,8 @@ them here.
 - Fail closed. A missing credential, judge failure, timeout, or malformed
   answer never produces a "successful" judgment, and there is no fallback
   chain between providers/endpoints. The `fallbacks` option may try another
-  judgment model on the same deployment, but only on retryable failures
+  judgment model, each on the deployment and credentials its own ref resolves
+  to, but only on retryable failures
   (402/408/425/429, 5xx/outage, network/timeout); 401, 403, unknown-model
   diagnostics, and caller aborts surface immediately, and an exhausted chain
   throws the primary's diagnostic (a demoted primary's own failure is kept
@@ -59,20 +60,20 @@ them here.
   keeps one signal. Status errors surface the
   endpoint's own diagnostic (401 credential rejection, 402 funds, 403
   free-tier/pairing gate); new auth/HTTP code must preserve these readings.
-- Credentials: env override first, then the CLI store - the `opencode auth
-  export` subprocess channel, falling back to a direct read-only read of
-  the db-backed store (`src/store-db.ts`) when the subprocess is
-  unavailable in the running context; either way the active OAuth session
-  outranks a stored plain key, an oauth entry past its stored expiry is
-  skipped as stale, and the CLI-store level still serves the single
-  `opencode` integration - the jev deployment is chosen by the key↔endpoint
-  pairing, not a separate CLI integration - then the legacy
-  `~/.local/share/opencode/auth.json` entry. The store level is re-read
-  once per call on a credential-class rejection: 401, or a diagnostic
-  naming the key/credential as expired/revoked/invalid. The Console's 422
-  "Upstream request failed: Endpoint is unavailable" is a deployment
-  upstream outage, not a credential surface - do not re-read on it. A
-  legacy-only expired key surfaces the delete-the-legacy-entries remedy
+- Credentials: the provider registry's `settings.apiKey` (with `{env:VAR}`
+  templates resolved by the caller) outranks the CLI store, which reads the
+  provider's own integration - Console profiles use the single `opencode`
+  integration - via the `opencode auth export` subprocess and, when that is
+  unavailable, a direct read-only read of the db-backed store
+  (`src/store-db.ts`). An active OAuth session outranks a stored plain key;
+  an oauth entry past its stored expiry is skipped as stale. The legacy
+  `~/.local/share/opencode/auth.json` entry is the last resort. No judgment
+  env keys are read; key and endpoint always come from the same provider ref.
+  The store level is re-read once per call on a credential-class rejection:
+  401, or a diagnostic naming the key/credential as expired/revoked/invalid.
+  The Console's 422 "Upstream request failed: Endpoint is unavailable" is a
+  deployment upstream outage, not a credential surface - do not re-read on
+  it. A legacy-only expired key surfaces the delete-the-legacy-entries remedy
   (the live Console session is shadowed), never "create a new key". Never
   log, print, or persist a key.
 - Cached judgments store answers + usage only, never the judged state text.
@@ -173,9 +174,10 @@ them here.
 - On OpenCode 2.2.0+ judged calls go through `ctx.experimental.generate.decisions`
   (host credentials and all decision protocols), and `/jev-models` lists the
   host's decision-model registry via `model.list({ types: ["decision"] })`.
-  The handler awaits plugin readiness, so never call it from `setup`; the init
-  ping stays on the direct route and verification of host-only refs moves to
-  the first judged call. Map noul→predicate (optional true/false criteria),
+  The handler awaits plugin readiness, so never call it from `setup`; a
+  host-served ref is verified on the first judged call, not from a setup-time
+  direct ping, and setup never caches an optimistic or speculative verdict.
+  Map noul→predicate (optional true/false criteria),
   choice criteria→choices and score criteria→levels; refusals and non-matching
   answers fail closed.
   A shape/validation error from the host (or a changed answer format)
