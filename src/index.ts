@@ -713,8 +713,11 @@ const hostJudging = (): boolean => HOST_DECISIONS_READY && typeof HOST_DECISIONS
  * stay fail-closed with the host's own diagnostic. */
 class HostDecisionApiShapeError extends Error {}
 
+// Only failures that can come from *our* side of the contract demote the host
+// path. Provider validation errors, bad arguments and refusal text are real
+// judgment failures and must surface with the host's own diagnostic.
 const HOST_SHAPE_PATTERN =
-  /malformed response|unsupported answer type|duplicate answer|is not a function|not a function|unknown key|unknown property|unrecognized|unexpected (key|property|argument)|invalid arguments|validation error|cannot read propert/i
+  /malformed response|unsupported answer type|duplicate answer|is not a function|not a function|cannot read propert/i
 
 function isHostShapeError(err: unknown): boolean {
   if (err instanceof HostDecisionApiShapeError) return true
@@ -1016,7 +1019,14 @@ async function hostJudge(
     typeof state === "string"
       ? [{ type: "text" as const, text: state }]
       : [{ type: "json" as const, value: state as any }]
-  const hostQuestions = toHostDecisionQuestions(questions)
+  let hostQuestions: any[]
+  try {
+    hostQuestions = toHostDecisionQuestions(questions)
+  } catch (err) {
+    // Question translation is part of the host contract: a shape it cannot
+    // carry demotes the host path so a ref with an endpoint can retry direct.
+    throw new HostDecisionApiShapeError(String((err as Error)?.message ?? err))
+  }
   let result: any
   try {
     result = await HOST_DECISIONS({
@@ -1033,7 +1043,18 @@ async function hostJudge(
     throw err
   }
   if (signal?.aborted) throw new Error("jev: aborted")
-  if (!result || !Array.isArray(result.answers) || result.answers.length !== questions.length) {
+  if (!result || !Array.isArray(result.answers)) {
+    throw new HostDecisionApiShapeError("answers do not match questions")
+  }
+  if (result.answers.length !== questions.length) {
+    // A refusal can omit later answers; that is a fail-closed judgment, not a
+    // changed API contract, so it must not demote the host path.
+    const refusal = result.answers.find((a: any) => a?.type === "error")
+    if (refusal) {
+      throw new Error(
+        `jev: host answer error: ${String(refusal.reason ?? "decision error")} - ${String(refusal.message ?? "the host refused this question")}`,
+      )
+    }
     throw new HostDecisionApiShapeError("answers do not match questions")
   }
   let answers: Record<string, any>
@@ -2047,8 +2068,9 @@ export default Plugin.define({
     // A fresh host starts undecidable; a previous setup's allowlist must not
     // deny its providers before the first registry read.
     HOST_PROVIDER_GATE.enabled = null
-    const hostDecisions = (ctx as any)?.experimental?.generate?.decisions
-    HOST_DECISIONS = typeof hostDecisions === "function" ? (input: any) => hostDecisions(input) : undefined
+    const generateApi = (ctx as any)?.experimental?.generate
+    HOST_DECISIONS =
+      typeof generateApi?.decisions === "function" ? (input: any) => generateApi.decisions(input) : undefined
     HOST_DECISIONS_READY = false
     let credentialEventCleanup: (() => void) | undefined = undefined
     const modelOption = typeof o.model === "string" && o.model.trim() !== "" ? o.model.trim() : undefined
