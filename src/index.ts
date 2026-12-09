@@ -2277,8 +2277,12 @@ export default Plugin.define({
     }
     if (chainOk) {
       const active = deployCheck.ok ? resolveModel() : healthyFallback ?? resolveModel()
+      const servingTarget = targetFor(active)
+      const servingHost = servingTarget.endpoint
+        ? deployHost(servingTarget.endpoint)
+        : `host:${servingTarget.providerID ?? "opencode"}`
       console.log(
-        `[jev] init: deployment ok - ${active} @ ${deployHost(resolveEndpoint())}${
+        `[jev] init: deployment ok - ${active} @ ${servingHost}${
           deployCheck.ok ? "" : ` (primary ${resolveModel()} unavailable; serving from the fallback chain)`
         }`,
       )
@@ -3056,9 +3060,7 @@ export default Plugin.define({
               return {
                 provider: effective.includes("/") ? effective.slice(0, effective.indexOf("/")) : "opencode",
                 endpoint:
-                  hostJudging() && !statusTarget.endpoint
-                    ? `host:${statusTarget.providerID ?? "opencode"}`
-                    : resolveEndpoint(),
+                  statusTarget.endpoint ?? `host:${statusTarget.providerID ?? "opencode"}`,
                 model: resolveModel(),
                 ...(pick ? { pick } : {}),
                 catalog: DECISION_SOURCE ?? "unknown",
