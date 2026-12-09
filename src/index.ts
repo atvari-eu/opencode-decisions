@@ -1767,19 +1767,20 @@ async function checkDeployState(
   const model = requestedModel ?? resolveModel()
   const target = targetFor(model)
   const fingerprint = fingerprintOfModel(model)
-  // A host-only model has no direct System One endpoint: the host API is its
-  // route. During setup that API is not callable yet (it waits for plugin
-  // readiness), so verification moves to the first post-setup judged call.
-  if (HOST_DECISIONS !== undefined && !target.endpoint) {
-    if (!HOST_DECISIONS_READY) return { ok: true, fingerprint }
+  // Once the host API is ready, it is the route judged calls take for any
+  // non-long-context model, endpoint or not. Verify on that same transport so
+  // a speculative registry /systemone URL cannot fault a host-served model.
+  if (HOST_DECISIONS !== undefined && HOST_DECISIONS_READY) {
+    // During setup the handler waits for plugin readiness; that optimistic
+    // verdict is deferred below and re-checked on the first judged call.
     try {
       await hostJudge(target, PING_QUESTIONS, PING_STATE, AbortSignal.timeout(10_000))
       return { ok: true, fingerprint }
     } catch (err) {
       if (err instanceof HostDecisionApiShapeError) {
         disableHostDecisions(err.message)
-        // Fall through: a host-only model has no direct endpoint, so a shape
-        // break fails closed here while Console/registry refs keep working.
+        // Fall through to the direct route with this ref's own endpoint; a
+        // host-only ref then fails closed with the no-endpoint fault.
       } else {
         const message = String((err as Error)?.message ?? err)
         const { kind, detail } = classifyJevFailure(message)
@@ -2175,12 +2176,24 @@ export default Plugin.define({
     await resolveDeploymentEndpoint(ctx)
     const deployCheck = await checkDeployState()
     DEPLOY_FINGERPRINT = deployCheck.fingerprint
-    DEPLOY_VERDICTS.set(
-      deployCheck.fingerprint,
-      deployCheck.ok
-        ? { ok: true, at: new Date().toISOString() }
-        : { ok: false, fault: deployCheck.fault, at: new Date().toISOString() },
-    )
+    // A host-only model cannot be verified from setup (the host API waits for
+    // readiness). Do not cache that optimistic "ok": the first judged call
+    // must run the real check, otherwise a broken host model stays green.
+    // While the host API is not yet ready it may still serve this model at the
+    // first judged call, so a direct ping failure is not authoritative yet.
+    const hostCheckPending = !HOST_DECISIONS_READY && HOST_DECISIONS !== undefined
+    const primaryPending = hostCheckPending && (!deployCheck.ok || !targetFor(resolveModel()).endpoint)
+    if (primaryPending) {
+      // A verdict cached by an earlier setup must not outlive the deferred check.
+      DEPLOY_VERDICTS.delete(deployCheck.fingerprint)
+    } else {
+      DEPLOY_VERDICTS.set(
+        deployCheck.fingerprint,
+        deployCheck.ok
+          ? { ok: true, at: new Date().toISOString() }
+          : { ok: false, fault: deployCheck.fault, at: new Date().toISOString() },
+      )
+    }
     // Fallback members are ping-verified at startup too, so a dead primary
     // (rate limit, removed model, funds) is skipped without paying a failed
     // judged call on every turn. Credential, gate, no-endpoint, and a
@@ -2197,12 +2210,16 @@ export default Plugin.define({
     if (!deploymentWideFault) {
       for (const model of OPTIONS_FALLBACKS) {
         const check = await checkDeployState(model)
-        DEPLOY_VERDICTS.set(
-          check.fingerprint,
-          check.ok
-            ? { ok: true, at: new Date().toISOString() }
-            : { ok: false, fault: check.fault, at: new Date().toISOString() },
-        )
+        const fallbackPending = hostCheckPending && (!check.ok || !targetFor(model).endpoint)
+        if (fallbackPending) DEPLOY_VERDICTS.delete(check.fingerprint)
+        else {
+          DEPLOY_VERDICTS.set(
+            check.fingerprint,
+            check.ok
+              ? { ok: true, at: new Date().toISOString() }
+              : { ok: false, fault: check.fault, at: new Date().toISOString() },
+          )
+        }
         fallbackHealth.push({ model, ok: check.ok })
         if (!check.ok) {
           console.log(`[jev] init: fallback ${model} unavailable - ${check.fault.message}`)
@@ -2210,7 +2227,7 @@ export default Plugin.define({
       }
     }
     const healthyFallback = fallbackHealth.find((entry) => entry.ok)?.model
-    const chainOk = deployCheck.ok || healthyFallback !== undefined
+    const chainOk = deployCheck.ok || healthyFallback !== undefined || primaryPending
     // Buffered init fault: the deployment check runs before the RPC
     // registration exists, so its message is delivered event-first below.
     // The stored entry is also what late subscribers read via configFault().
@@ -2245,7 +2262,7 @@ export default Plugin.define({
       console.error(`[jev] init: config-fault surfacing skipped (${String((err as Error)?.message ?? err)})`)
     }
     if (chainOk) {
-      const active = deployCheck.ok ? resolveModel() : healthyFallback!
+      const active = deployCheck.ok ? resolveModel() : healthyFallback ?? resolveModel()
       console.log(
         `[jev] init: deployment ok - ${active} @ ${deployHost(resolveEndpoint())}${
           deployCheck.ok ? "" : ` (primary ${resolveModel()} unavailable; serving from the fallback chain)`

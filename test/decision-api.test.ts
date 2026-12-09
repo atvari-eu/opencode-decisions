@@ -204,7 +204,22 @@ async function boot(
     credential: { transform },
     experimental: { transform },
   }
-  if (decisions) (ctx as any).experimental = { transform, generate: { decisions } }
+  if (decisions) {
+    // A host answers the plugin's own availability ping before any judged
+    // call; the fake host handles it so the tests exercise the real questions.
+    (ctx as any).experimental = {
+      transform,
+      generate: {
+        decisions: async (input: any) => {
+          const names = (input?.questions ?? []).map((q: any) => q.name)
+          if (names.length === 1 && names[0] === "deploy-check") {
+            return { answers: [{ type: "predicate", name: "deploy-check", probability: 1 }] }
+          }
+          return decisions(input)
+        },
+      },
+    }
+  }
   await (plugin as any).setup(ctx)
   return {
     decide: registeredTools.find((t) => t?.name === "decide"),
@@ -364,7 +379,7 @@ describe("host decision transport (fake host)", () => {
 
   test("a credential failure on the host stays fail-closed and keeps the host path", async () => {
     let hostCalls = 0
-    const host = await boot("vercel/s1-fast", async () => {
+    const host = await boot("vercel/s1-fast-cred", async () => {
       hostCalls += 1
       throw new Error("Generation credentials are unavailable")
     })
