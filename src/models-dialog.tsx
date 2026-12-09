@@ -6,7 +6,7 @@
 //
 // Layout follows the built-in /models picker: group headers separated by one
 // blank row, model rows aligned with their header, a favorite asterisk on the
-// right in the primary action color, a leading current-model marker, and the
+// right in the dialog surface's formfield color, a leading current-model marker, and the
 // provider name inline after the model name while filtering (where group
 // headers disappear).
 // Keyboard handling rides a modal keymap layer, the same surface the host's
@@ -50,9 +50,17 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
   const done = new Promise<string | undefined>((resolve) => {
     settle = resolve
   })
+  // dialog.clear() synchronously calls the onClose we pass to dialog.show,
+  // i.e. `close` below. onClose must only settle: clearing from it recurses
+  // into the host and never resolves (which broke enter and escape).
+  let result: string | undefined
   const close = (): void => {
+    settle(result)
+  }
+  const finish = (value: string | undefined): void => {
+    result = value
     dialog?.clear?.()
-    settle(undefined)
+    settle(value)
   }
 
   function Dialog() {
@@ -130,15 +138,13 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
     const pick = (id: string): void => {
       // Never act on a hidden row: a filter can leave a stale selection.
       if (!id || !rows().some((row) => row.kind === "model" && row.id === id)) return
-      dialog?.clear?.()
-      settle(id)
+      finish(id)
     }
     const pickActive = (): void => pick(active() ?? "")
     const reset = (): void => {
       if (!props.canReset) return
       void props.onReset()
-      dialog?.clear?.()
-      settle(undefined)
+      finish(undefined)
     }
 
     // The host dialog pushes a "modal" mode and owns escape itself. A
@@ -159,7 +165,7 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
         { id: "jev.models.end", title: "Last model", bind: "end", run: () => jump("last") },
         { id: "jev.models.pick", title: "Pick model", bind: "return", run: pickActive },
         // The built-in picker closes on escape even while its filter is set.
-        { id: "jev.models.close", title: "Close dialog", bind: "escape", run: close },
+        { id: "jev.models.close", title: "Close dialog", bind: "escape", run: () => finish(undefined) },
         { id: "jev.models.favorite", title: "Toggle favorite", bind: "ctrl+f", run: toggleFavorite },
         { id: "jev.models.reset", title: "Reset pin", bind: "ctrl+r", enabled: () => props.canReset, run: reset },
       ],
@@ -178,7 +184,7 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
     const [resetHover, setResetHover] = createSignal(false)
 
     return (
-      <box flexDirection="column" width="100%" paddingLeft={1}>
+      <box flexDirection="column" width="100%" paddingTop={1} paddingLeft={3} paddingRight={3} paddingBottom={1}>
         <box flexShrink={0} flexDirection="row" marginBottom={1}>
           <input
             focused
@@ -204,12 +210,15 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
             }}
             textColor={props.tokens.activeText}
             placeholderColor={props.tokens.muted}
+            // The input binds return to its own submit action, so it can
+            // consume Enter before the keymap layer sees it.
+            onSubmit={() => pickActive()}
           />
           <text
             flexShrink={0}
             fg={props.tokens.muted}
             selectable={false}
-            onMouseUp={close}
+            onMouseUp={() => finish(undefined)}
           >
             {" esc"}
           </text>
@@ -220,22 +229,29 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
           }}
           flexGrow={1}
           minHeight={0}
+          // full-bleed list like the built-in: cancel the dialog's 3-col inset
+          marginLeft={-3}
+          marginRight={-3}
           scrollbarOptions={{ visible: false }}
           scrollAcceleration={{ tick: () => 3, reset: () => {} }}
           maxHeight={Math.max(1, Math.min(rows().length, Math.floor(((context?.renderer?.height ?? 40) as number) / 2) - 6))}
         >
           {rows().length === 0 ? (
-            <text fg={props.tokens.muted} selectable={false}>
-              {searching() ? "No results found" : "No items available"}
-            </text>
+            <box paddingLeft={4}>
+              <text fg={props.tokens.muted} selectable={false}>
+                {searching() ? "No results found" : "No items available"}
+              </text>
+            </box>
           ) : (
             rows().map((row) => {
               if (row.kind === "blank") return <text selectable={false}>{""}</text>
               if (row.kind === "header") {
                 return (
-                  <text fg={props.tokens.muted} selectable={false}>
-                    {row.label}
-                  </text>
+                  <box paddingLeft={4}>
+                    <text fg={props.tokens.muted} selectable={false}>
+                      {row.label}
+                    </text>
+                  </box>
                 )
               }
               const isActive = row.id === active()
@@ -248,7 +264,9 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
                   flexDirection="row"
                   width="100%"
                   flexShrink={0}
-                  backgroundColor={isActive ? props.tokens.activeBackground : undefined}
+                  // Full-width rows like the built-in picker: the highlight
+                  // spans the dialog, a one-column gutter is always reserved
+                  // for the selected indicator.
                   // Mouse support like the built-in picker: hovering moves the
                   // highlight, a click moves it and picks.
                   onMouseDown={() => setActive(row.id)}
@@ -258,30 +276,58 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
                   onMouseUp={() => pick(row.id)}
                 >
                   <text
+                    flexShrink={0}
+                    width={1}
                     selectable={false}
-                    flexGrow={1}
-                    wrapMode="none"
-                    truncate
-                    fg={isActive ? props.tokens.activeText : props.tokens.text}
+                    fg={isActive ? props.tokens.activeBackground : undefined}
                   >
-                    <span style={{ fg: row.current ? props.tokens.selected : undefined }}>
-                      {row.current ? "▪ " : ""}
-                    </span>
-                    <span>{row.title}</span>
-                    <span style={{ fg: props.tokens.muted }}>
-                      {searching() && row.group ? ` ${row.group}` : ""}
-                    </span>
-                    <span style={{ fg: props.tokens.muted }}>{row.fault ? ` · no: ${row.fault}` : ""}</span>
+                    {isActive ? "┃" : " "}
                   </text>
-                  <text flexShrink={0} fg={props.tokens.activeText} selectable={false}>
-                    {row.starred ? "*" : ""}
-                  </text>
+                  <box
+                    flexGrow={1}
+                    flexDirection="row"
+                    gap={1}
+                    paddingLeft={row.current ? 1 : 3}
+                    paddingRight={4}
+                    backgroundColor={isActive ? props.tokens.activeBackground : undefined}
+                  >
+                    {row.current && (
+                      <text flexShrink={0} fg={props.tokens.selected} selectable={false}>
+                        {"▪"}
+                      </text>
+                    )}
+                    <text
+                      selectable={false}
+                      flexGrow={1}
+                      wrapMode="none"
+                      truncate
+                      fg={isActive ? props.tokens.activeText : props.tokens.text}
+                    >
+                      <span>{row.title}</span>
+                      <span style={{ fg: props.tokens.muted }}>
+                        {searching() && row.group ? ` ${row.group}` : ""}
+                      </span>
+                      <span style={{ fg: props.tokens.muted }}>{row.fault ? ` · no: ${row.fault}` : ""}</span>
+                    </text>
+                    <text flexShrink={0} fg={props.tokens.selected} selectable={false}>
+                      {row.starred ? "*" : ""}
+                    </text>
+                  </box>
                 </box>
               )
             })
           )}
         </scrollbox>
-        <box flexShrink={0} flexDirection="row" justifyContent="space-between" marginTop={1}>
+        <box
+          flexShrink={0}
+          flexDirection="row"
+          justifyContent="space-between"
+          marginTop={1}
+          marginLeft={-3}
+          marginRight={-3}
+          paddingLeft={2}
+          paddingRight={2}
+        >
           <box flexDirection="row" gap={1} flexShrink={0}>
             <box
               flexShrink={0}
