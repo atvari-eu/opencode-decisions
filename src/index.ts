@@ -2296,18 +2296,34 @@ export default Plugin.define({
       const controller = new AbortController()
       credentialEventCleanup = () => controller.abort()
       void (async () => {
-        try {
-          for await (const ev of credentialEvents.subscribe({
-            types: ["credential.updated", "credential.switched"],
-            signal: controller.signal,
-          })) {
+        let delay = 5_000
+        let empty = 0
+        while (!controller.signal.aborted) {
+          let seen = 0
+          try {
+            for await (const ev of credentialEvents.subscribe({
+              types: ["credential.updated", "credential.switched"],
+              signal: controller.signal,
+            })) {
+              if (controller.signal.aborted) return
+              seen += 1
+              clearCliStoreCredentials()
+            }
             if (controller.signal.aborted) return
-            clearCliStoreCredentials()
+          } catch (err) {
+            if (controller.signal.aborted) return
+            console.error(
+              `[jev] credential events: subscription ended (${String((err as Error)?.message ?? err)}) - reattaching`,
+            )
           }
-        } catch (err) {
-          if (!controller.signal.aborted) {
-            console.log("[jev] credential events unavailable - CLI store cache re-reads on auth failures only")
+          if (seen > 0) {
+            delay = 5_000
+            empty = 0
+          } else {
+            delay = Math.min(5_000 * 2 ** empty, 60_000)
+            empty += 1
           }
+          await new Promise((resolve) => setTimeout(resolve, delay))
         }
       })()
     }
