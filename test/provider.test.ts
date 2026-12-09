@@ -14,6 +14,7 @@ import {
   inlineScreenFailure,
   jevUserError,
   providerInfoBaseURL,
+  resolveEnvTemplate,
   resolveProviderBaseURL,
   surfaceTitle,
   systemoneRoute,
@@ -43,6 +44,37 @@ describe("decisionProvidersFromRegistry", () => {
     ])
   })
 
+  test("a settings.apiKey is extracted, {env:VAR} templates resolved", () => {
+    process.env.JEV_TEMPLATE_PROBE = "resolved-key"
+    try {
+      expect(
+        decisionProvidersFromRegistry([
+          {
+            id: "local",
+            settings: { baseURL: "http://127.0.0.1:8080/v1", apiKey: "{env:JEV_TEMPLATE_PROBE}" },
+            models: { m: { type: "decision" } },
+          },
+          {
+            id: "plain",
+            settings: { baseURL: "http://127.0.0.1:8081/v1", apiKey: "raw-key" },
+            models: { m: { type: "decision" } },
+          },
+          {
+            id: "unset",
+            settings: { baseURL: "http://127.0.0.1:8082/v1", apiKey: "{env:JEV_TEMPLATE_UNSET_PROBE}" },
+            models: { m: { type: "decision" } },
+          },
+        ]),
+      ).toEqual([
+        { id: "local", endpoint: "http://127.0.0.1:8080/v1/systemone", models: ["m"], apiKey: "resolved-key" },
+        { id: "plain", endpoint: "http://127.0.0.1:8081/v1/systemone", models: ["m"], apiKey: "raw-key" },
+        { id: "unset", endpoint: "http://127.0.0.1:8082/v1/systemone", models: ["m"] },
+      ])
+    } finally {
+      delete process.env.JEV_TEMPLATE_PROBE
+    }
+  })
+
   test("V2 ProviderRecord.provider, { data } wrappers and Map models are read", () => {
     const models = new Map([
       ["Kev-0.8B", { id: "Kev-0.8B", type: "decision" }],
@@ -68,6 +100,18 @@ describe("decisionProvidersFromRegistry", () => {
       decisionProvidersFromRegistry([{ id: "local", settings: local.settings, models: { chat: { type: "chat" } } }]),
     ).toEqual([])
     expect(decisionProvidersFromRegistry(undefined)).toEqual([])
+  })
+
+  test("a baseURL with an unresolved ${VAR} placeholder is skipped", () => {
+    expect(
+      decisionProvidersFromRegistry([
+        {
+          id: "local",
+          settings: { baseURL: "https://api.example.com/accounts/${EXAMPLE_ACCOUNT_ID}/v1" },
+          models: { m: { type: "decision" } },
+        },
+      ]),
+    ).toEqual([])
   })
 })
 
@@ -208,17 +252,15 @@ describe("systemoneRoute", () => {
 })
 
 describe("credentialChain", () => {
-  test("opencode: Console chain (TYPESAFE then OPENCODE env, CLI 'opencode', legacy entry)", () => {
+  test("opencode: Console chain (CLI 'opencode' integration, legacy entry)", () => {
     expect(credentialChain("opencode")).toEqual({
-      envKeys: ["TYPESAFE_API_KEY", "OPENCODE_API_KEY"],
       cliIntegration: "opencode",
       legacyId: "opencode",
     })
   })
 
-  test("opencode-go: Go env key, same Console CLI integration, own legacy entry", () => {
+  test("opencode-go: same Console CLI integration, own legacy entry", () => {
     expect(credentialChain("opencode-go")).toEqual({
-      envKeys: ["OPENCODE_GO_API_KEY"],
       cliIntegration: "opencode",
       legacyId: "opencode-go",
     })
@@ -226,7 +268,6 @@ describe("credentialChain", () => {
 
   test("configured ids pair with their own integration (CLI store lists logged-in providers)", () => {
     expect(credentialChain("local")).toEqual({
-      envKeys: ["TYPESAFE_API_KEY"],
       cliIntegration: "local",
       legacyId: "local",
     })
@@ -234,6 +275,35 @@ describe("credentialChain", () => {
 
   test("no id = default Console deployment", () => {
     expect(credentialChain(undefined)).toEqual(credentialChain("opencode"))
+  })
+
+  test("a registry-passed apiKey rides the chain", () => {
+    expect({ ...credentialChain("local"), apiKey: "from-registry" }).toEqual({
+      apiKey: "from-registry",
+      cliIntegration: "local",
+      legacyId: "local",
+    })
+  })
+})
+
+describe("resolveEnvTemplate", () => {
+  test("a literal key passes through, {env:VAR} resolves from the environment", () => {
+    expect(resolveEnvTemplate("literal-key")).toBe("literal-key")
+    process.env.JEV_TEMPLATE_PROBE = "resolved-key"
+    try {
+      expect(resolveEnvTemplate("{env:JEV_TEMPLATE_PROBE}")).toBe("resolved-key")
+      expect(resolveEnvTemplate(" {env:JEV_TEMPLATE_PROBE} ")).toBe("resolved-key")
+      expect(resolveEnvTemplate("{env:JEV_TEMPLATE_UNSET_PROBE}")).toBeUndefined()
+    } finally {
+      delete process.env.JEV_TEMPLATE_PROBE
+    }
+  })
+
+  test("empty, non-string and non-template-brace values yield nothing or literal", () => {
+    expect(resolveEnvTemplate("")).toBeUndefined()
+    expect(resolveEnvTemplate(undefined)).toBeUndefined()
+    expect(resolveEnvTemplate("not a template")).toBe("not a template")
+    expect(resolveEnvTemplate("{env:}")).toBe("{env:}")
   })
 })
 
@@ -314,9 +384,9 @@ describe("deployFaultText", () => {
     expect(jevUserError(fault("unknown", "weird body").surface)).toBeUndefined()
   })
 
-  test("no-credential message points at the env chain", () => {
-    expect(fault("no-credential").message).toContain("env key")
-    expect(fault("no-credential").message).toContain("TYPESAFE_API_KEY")
+  test("no-credential message points at the registry apiKey or the CLI login", () => {
+    expect(fault("no-credential").message).toContain("settings.apiKey")
+    expect(fault("no-credential").message).toContain("opencode auth login")
   })
 
   test("no-endpoint fault names the unresolved provider id", () => {

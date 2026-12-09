@@ -28,14 +28,14 @@ afterAll(() => {
 
 const LATE_PROVIDER = {
   id: "munito",
-  settings: { baseURL: "http://127.0.0.1:8791/v1" },
+  settings: { baseURL: "http://127.0.0.1:8791/v1", apiKey: "local-key" },
   models: { "decide-v1": { name: "Decide", type: "decision" } },
 }
 
 async function boot(registry: () => unknown[]) {
   const home = mkdtempSync(join(tmpdir(), "jev-provider-late-"))
   SCRATCH.push(home)
-  pinEnv({ PATH: "", XDG_DATA_HOME: home, JEV_ENDPOINT: undefined, TYPESAFE_API_KEY: "local-key" })
+  pinEnv({ PATH: "", XDG_DATA_HOME: home })
   const prevFetch = globalThis.fetch
   globalThis.fetch = (async (url: any, init: any) => {
     const target = String(url)

@@ -565,7 +565,7 @@ describe("candidate model facts", () => {
 
 const FIXTURES: Array<{ prompt: string; pick: string }> = [
   { prompt: "rename the variable x to y in config.ts", pick: "acme/base#low" },
-  { prompt: "what does the env var JEV_ENDPOINT default to?", pick: "acme/base#none" },
+  { prompt: "what does the env var NODE_ENV default to?", pick: "acme/base#none" },
   { prompt: "please fix the flaky CI test in the release pipeline", pick: "acme/base#medium" },
   { prompt: "refactor storage into a repository layer across the codebase", pick: "acme/fast#medium" },
   { prompt: "debug why the websocket drops under load; be careful, prod depends on it", pick: "zeta/flagship#xhigh" },

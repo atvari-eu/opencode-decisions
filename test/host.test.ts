@@ -7,14 +7,20 @@
 // tests own. Where a hook has a clearly specified effect (event.effect /
 // annotate text), we still assert it.
 //
-// The judge endpoint is pointed at a refused port (fast ECONNREFUSED, no
-// network) and OPENCODE_BIN at /bin/false, so judged paths fail closed
+// The judge endpoint fails like a refused port (fast local fetch throw, no
+// network) and OPENCODE_BIN is /bin/false, so judged paths fail closed
 // quickly instead of contacting anything real.
 
-import { describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, test } from "bun:test"
 import { escalationGrantsKey, escalationHash, ESCALATION_GRANT_TTL_MS } from "../src/logic"
 
-process.env.JEV_ENDPOINT = "http://127.0.0.1:1/"
+const OFFLINE_FETCH = globalThis.fetch
+globalThis.fetch = (async () => {
+  throw new Error("fetch failed: ECONNREFUSED")
+}) as unknown as typeof globalThis.fetch
+afterAll(() => {
+  globalThis.fetch = OFFLINE_FETCH
+})
 process.env.OPENCODE_BIN = "/bin/false"
 // the db-backed store channel must not reach the operator's real store
 // (bun caches homedir() at process start, so $HOME pins would not isolate)

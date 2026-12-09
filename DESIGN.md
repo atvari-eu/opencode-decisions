@@ -957,13 +957,12 @@ be retyped into plugin options, and a config change (renamed provider,
 moved baseURL) must propagate without touching the plugin again. The model
 id now carries the deployment as `<provider>/<id>`.
 
-Resolution uses live sources only. `JEV_ENDPOINT` overrides every ref and
-skips the registry. Otherwise a ref's prefix is looked up in `DECISION_TARGETS`:
-the two Console profiles (`opencode`/`opencode-go`) come from the decision
-catalog and the Go models endpoint, while every other provider comes from
-the OpenCode provider registry (`provider.list`), which yields
-`settings.baseURL` joined with the documented `/systemone` suffix and the
-models typed `decision`. Custom local providers need no plugin option at
+Resolution uses live sources only. A ref's prefix is looked up in
+`DECISION_TARGETS`: the two Console profiles (`opencode`/`opencode-go`) come
+from the decision catalog and the Go models endpoint, while every other
+provider comes from the OpenCode provider registry (`provider.list`), which
+yields `settings.baseURL` joined with the documented `/systemone` suffix and
+the models typed `decision`. Custom local providers need no plugin option at
 all. Bare ids judge on the default Console route (catalog base, baked
 product route as last resort). The suffix is a documented convention of the
 System One interface; a deployment that does not follow it is not guessed
@@ -979,13 +978,13 @@ no credential reads happen on that path; a provider with no resolvable
 credential is still offered in the picker and fails closed when judged.
 
 Credentials pair with the ref's provider id: Console profiles keep the
-Console chain (`TYPESAFE_API_KEY`/`OPENCODE_API_KEY`/`OPENCODE_GO_API_KEY`
-→ the single `opencode` export integration → legacy `auth.json` entry);
-configured ids pair with their own integration (`TYPESAFE_API_KEY` → their
+Console chain (the single `opencode` export integration → legacy `auth.json`
+entry); configured ids pair with their own integration (their
 `opencode auth export` entry → their `auth.json` entry), because the CLI
-store lists every logged-in integration. `JEV_ENDPOINT` skips the CLI store
-for every chain. The routing allowlist still gates auto pools, but never
-filters decision models in `/jev-models`.
+store lists every logged-in integration. The registry passes the provider's
+own `settings.apiKey` (`{env:VAR}` templates resolved) and it outranks the
+shared stores. The routing allowlist still gates
+auto pools, but never filters decision models in `/jev-models`.
 
 ## Decision-model discovery: the models.dev catalog slice, not static lists
 
@@ -1027,7 +1026,7 @@ session does not serve. Decision call sites refresh the gate themselves: the
 registry is empty during user-plugin setup and can become decidable later, and
 routing may be disabled. An empty registry, one without `activation`, or a
 failed read decides nothing (fail open; a failed read keeps the last decidable
-set), and `JEV_ENDPOINT` / custom-URL deployments skip the registry entirely.
+set).
 
 Fetch discipline: once per process at init with a 10s timeout, mirrored
 into plugin storage; a failed fetch serves the storage snapshot (any age,

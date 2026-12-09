@@ -232,12 +232,6 @@ export function statusSections(
     const expiresAt = auth.expires ? Date.parse(auth.expires) : NaN
     const expires = Number.isFinite(expiresAt) ? ` · expires ${localStamp(expiresAt)}` : ""
     health.push({ text: `credential: ${auth.source}${kind}${expires}`, muted: true })
-    if (auth.endpointOverride) {
-      health.push({
-        text: "endpoint override: JEV_ENDPOINT (CLI credential store skipped)",
-        muted: true,
-      })
-    }
   } else {
     health.push({ text: "credential: not resolved yet (no judged call this process)", muted: true })
   }

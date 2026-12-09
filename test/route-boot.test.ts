@@ -13,12 +13,21 @@
 
 import { afterAll, describe, expect, test } from "bun:test"
 
-process.env.JEV_ENDPOINT = "http://127.0.0.1:1/"
 process.env.OPENCODE_BIN = "/bin/false"
 // one store-family pin: with the subprocess neutralized, the db-backed
 // channel compensates - keep it away from the operator's real store here
 // (bun caches homedir(), so the XDG path pin is the effective one)
 process.env.XDG_DATA_HOME = `/tmp/jev-nostore-${process.pid}`
+
+// No JEV_ENDPOINT any more: pin the offline behavior with a fetch stub that
+// fails like a refused port (fast local throw, no network). Discovery fails
+// -> the baked Console route stays; the init ping fails -> every judged
+// feature is faulted closed, exactly the state the routing below must
+// recover from.
+const OFFLINE_FETCH = globalThis.fetch
+globalThis.fetch = (async () => {
+  throw new Error("fetch failed: ECONNREFUSED")
+}) as unknown as typeof globalThis.fetch
 
 const AUTO = { providerID: "opencode-decisions", id: "auto" }
 const AUTO_REVIEW = { providerID: "opencode-decisions", id: "auto-review" }
@@ -127,7 +136,7 @@ async function setup(host: ReturnType<typeof makeHost>) {
 }
 
 afterAll(() => {
-  delete process.env.JEV_ENDPOINT
+  globalThis.fetch = OFFLINE_FETCH
   delete process.env.OPENCODE_BIN
 })
 

@@ -43,22 +43,16 @@
 //                                 results are dropped/truncated by jev verdicts,
 //                                 user/assistant text stays verbatim
 //
-// Env contract identical to the `jev` CLI and skills:
-//   provider plugin option: "opencode" (Console, default), "opencode-go",
-//     any other id registered in the OpenCode provider config (resolved
-//     through the provider registry at init: settings.baseURL + the System
-//     One route), or an http(s) endpoint URL (explicit deployment; plain
-//     http only for loopback hosts)
-//   JEV_ENDPOINT - explicit endpoint override; skips registry resolution
-//   Credential chains (key source per resolved kind):
-//   opencode: TYPESAFE_API_KEY | OPENCODE_API_KEY | CLI Console login |
-//     legacy auth store
-//   opencode-go: OPENCODE_GO_API_KEY | CLI Console login | legacy store
-//   host-registered id: TYPESAFE_API_KEY | CLI store entry of the provider
-//     id (`opencode auth login <provider>`) | legacy auth store entry
-//   explicit URL: TYPESAFE_API_KEY only (no id to pair with)
+// Env contract:
 //   JEV_MODEL (default: opencode/jev-1.13-free)
 //   - `model` plugin option wins over JEV_MODEL; both win over the default
+//   Deployments come from model refs, no env override: a full
+//   "<provider>/<id>" ref resolves through the OpenCode provider registry
+//   (settings.baseURL + the System One route), a bare id keeps the default
+//   Console deployment. Credential chains (key source per ref prefix):
+//   any id: the registry-passed settings.apiKey | the CLI store entry of
+//     the provider id (Console login for "opencode"/"opencode-go",
+//     `opencode auth login <provider>` otherwise) | legacy auth store entry
 //
 // At init the deployment resolves and the configured model is ping-checked
 // against the resolved endpoint once. A fault (unresolved provider, unknown
@@ -302,11 +296,9 @@ interface ToolContext {
 // Jev transport (env-resolved per call, key never logged or persisted)
 //
 // Credential priority (per resolved chain, see logic.ts credentialChain):
-//   1. Provider env keys - TYPESAFE_API_KEY / OPENCODE_API_KEY (opencode),
-//      OPENCODE_GO_API_KEY (opencode-go), TYPESAFE_API_KEY (host ids and
-//      explicit URLs) - explicit override. The TYPESAFE key is the
-//      deployment-agnostic override and must pair with the endpoint the
-//      operator points at.
+//   1. The api key the OpenCode provider registry passes (the provider
+//      record's settings.apiKey, `{env:VAR}` templates resolved) - explicit
+//      operator configuration, paired with the provider it configures.
 //   2. The OpenCode CLI's credential store (read once per process, cached
 //      and invalidated on worn credentials): a console API key or the
 //      active Console OAuth session for the single "opencode" Console
@@ -316,8 +308,7 @@ interface ToolContext {
 //      unavailable in the running context (e.g. a sandboxed service process
 //      refuses nested execs) - a direct read-only read of the CLI's
 //      db-backed store, the same live session the CLI refreshes on its own
-//      rejections (src/store-db.ts; never substitutes for env pairing: a
-//      JEV_ENDPOINT override still skips this entire source).
+//      rejections (src/store-db.ts).
 //   3. Legacy opencode auth store (auth.json, entry matching the resolved
 //      provider id / integration) - V1 installs and hand-planted keys;
 //      the V2 CLI no longer updates it. When such a key is the only one
@@ -329,7 +320,7 @@ interface ToolContext {
 
 interface Credential {
   key: string
-  source: "env" | "cli-store" | "auth-json"
+  source: "registry" | "cli-store" | "auth-json"
   /** The provider integration this credential belongs to (the provider
    * option id: "opencode", "opencode-go", or the host provider id). */
   integration: string
@@ -431,22 +422,20 @@ async function resolveKey(): Promise<Credential | undefined> {
 }
 
 async function resolveKeyWith(chain: CredentialChain): Promise<Credential | undefined> {
-  for (const envName of chain.envKeys) {
-    const value = process.env[envName]
-    if (typeof value === "string" && value.trim() !== "") {
-      rememberAuth({ source: "env", type: "key" })
-      return { key: value, source: "env", integration: chain.legacyId ?? "custom", type: "key" }
-    }
+  // The api key the provider registry passes (the provider record's
+  // settings.apiKey) is the operator's own configuration for exactly this
+  // provider, so it outranks the shared stores.
+  if (chain.apiKey) {
+    rememberAuth({ source: "registry", type: "key" })
+    return { key: chain.apiKey, source: "registry", integration: chain.legacyId ?? "custom", type: "key" }
   }
   // The CLI credential store holds the operator's own login (Console
   // integrations carry integration "opencode" - the single Console
   // integration the V2 CLI exposes - while host-registered providers carry
   // their own integration entry, e.g. a provider key added with
-  // `opencode auth login`). Consulted only while JEV_ENDPOINT is unset, so
-  // the exported key and the endpoint stay one deployment; explicit URL
-  // deployments (chain.cliIntegration undefined) never see it, because a
-  // Console key must not silently pair with a foreign endpoint.
-  if (!process.env.JEV_ENDPOINT && chain.cliIntegration) {
+  // `opencode auth login`). Key and endpoint always resolve from the same
+  // provider id, so they stay one deployment.
+  if (chain.cliIntegration) {
     const store = await loadCliStoreCredential(chain.cliIntegration)
     if (store) {
       rememberAuth({
@@ -483,7 +472,6 @@ async function resolveKeyWith(chain: CredentialChain): Promise<Credential | unde
 }
 
 function resolveEndpoint(): string {
-  if (process.env.JEV_ENDPOINT) return process.env.JEV_ENDPOINT
   return RESOLVED_ENDPOINT ?? CONSOLE_ENDPOINT
 }
 
@@ -568,7 +556,10 @@ async function discoverDecisionProviders(ctx: any, quiet = false): Promise<void>
     if (target.id === "opencode" || target.id === "opencode-go") continue
     found.set(target.id, {
       endpoint: target.endpoint,
-      chain: credentialChain(target.id),
+      chain: {
+        ...credentialChain(target.id),
+        ...(target.apiKey ? { apiKey: target.apiKey } : {}),
+      },
       models: target.models,
       ...(target.name ? { name: target.name } : {}),
       ...(target.names ? { names: target.names } : {}),
@@ -586,7 +577,6 @@ async function discoverDecisionProviders(ctx: any, quiet = false): Promise<void>
  * re-read from the local registry whenever a ref is resolved or the picker is
  * described. No network, no credential reads, no endpoint guessing. */
 async function refreshDecisionTargets(ctx: any): Promise<void> {
-  if (process.env.JEV_ENDPOINT) return
   await discoverDecisionProviders(ctx, true)
 }
 
@@ -601,12 +591,8 @@ interface JudgeTarget {
 
 /** The deployment a model ref judges on: a "<provider>/<id>" ref uses that
  * provider's registry-derived System One route and key chain, a bare id uses
- * the default Console deployment. JEV_ENDPOINT overrides every ref and keeps
- * the full ref as the model id (the endpoint decides whether it exists). */
+ * the default Console deployment. */
 function targetFor(ref: string): JudgeTarget {
-  if (process.env.JEV_ENDPOINT) {
-    return { id: ref, endpoint: process.env.JEV_ENDPOINT, chain: RESOLVED_CHAIN }
-  }
   const slash = ref.indexOf("/")
   const prefix = slash > 0 ? ref.slice(0, slash) : ""
   const provider = prefix ? DECISION_TARGETS.get(prefix) : undefined
@@ -846,7 +832,7 @@ async function jevJudgeInner(
   const cred = await resolveCred()
   if (!cred) {
     throw new Error(
-      "jev: no credential (set TYPESAFE_API_KEY, export OPENCODE_API_KEY, or run `opencode auth login` to sign in to the Console)",
+      "jev: no credential (set the provider's apiKey in the opencode config or run `opencode auth login` to sign in to the Console)",
     )
   }
 
@@ -1313,10 +1299,8 @@ let CONSOLE_CONSENT_INFLIGHT: Promise<void> | undefined
 
 /** Refreshes the cached consent switches (never throws, never logs the
  * session). Undefined leaves the structural exclusion in place: an
- * unreadable workspace policy must not route into a denied model. JEV_ENDPOINT
- * points at a foreign deployment, so its Console switches do not apply. */
+ * unreadable workspace policy must not route into a denied model. */
 async function loadConsoleConsent(): Promise<void> {
-  if (process.env.JEV_ENDPOINT) return
   if (CONSOLE_CONSENT && Date.now() - CONSOLE_CONSENT_AT < CONSOLE_CONSENT_TTL) return
   if (CONSOLE_CONSENT_INFLIGHT) return CONSOLE_CONSENT_INFLIGHT
   CONSOLE_CONSENT_INFLIGHT = (async () => {
@@ -1420,17 +1404,13 @@ function uniqueCandidates(candidates: readonly Candidate[]): Candidate[] {
   return out
 }
 
-/** Resolves the default deployment: JEV_ENDPOINT overrides everything;
- * otherwise the Console System One route comes from the decision catalog, with
- * the baked product route as last resort. Other providers are reached by full
- * "<provider>/<id>" refs through DECISION_TARGETS, discovered from the live
- * OpenCode provider registry (including custom ones). */
+/** Resolves the default deployment: the Console System One route comes from
+ * the decision catalog, with the baked product route as last resort. Other
+ * providers are reached by full "<provider>/<id>" refs through
+ * DECISION_TARGETS, discovered from the live OpenCode provider registry
+ * (including custom ones). */
 async function resolveDeploymentEndpoint(ctx: any): Promise<void> {
   RESOLVED_CHAIN = credentialChain()
-  if (process.env.JEV_ENDPOINT) {
-    RESOLVED_ENDPOINT = process.env.JEV_ENDPOINT
-    return
-  }
   await fetchDecisionIndex(ctx)
   await loadGoDecisions()
   await discoverDecisionProviders(ctx)
@@ -1824,7 +1804,7 @@ export default Plugin.define({
     }
     if (o.provider !== undefined) {
       console.log(
-        "[jev] provider: the \"provider\" option is retired - deployments follow full \"<provider>/<id>\" refs from the OpenCode provider registry (or JEV_ENDPOINT)",
+        "[jev] provider: the \"provider\" option is retired - deployments follow full \"<provider>/<id>\" refs from the OpenCode provider registry",
       )
     }
     const poolProviderOption = parsePoolProviderOption(o.poolProvider)
@@ -1851,9 +1831,9 @@ export default Plugin.define({
     }
 
     // -- init: resolve + check the deployment once per process ---------------
-    // resolveDeploymentEndpoint fills the endpoint (JEV_ENDPOINT env, baked
-    // Console route, custom URL, or the OpenCode provider registry for host
-    // ids) together with the credential chain; then the configured model is
+    // resolveDeploymentEndpoint fills the endpoint (baked Console route or
+    // the models.dev decision catalog) together with the credential chain;
+    // then the configured model is
     // ping-checked once against the resolved endpoint: one noul question,
     // one-line state, bounded timeout (decider models answer in a token; no
     // deployment exposes a listing route). While a fault is set, every
@@ -2677,7 +2657,6 @@ export default Plugin.define({
                     source: LAST_AUTH.source,
                     ...(LAST_AUTH.type ? { type: LAST_AUTH.type } : {}),
                     ...(expires ? { expires } : {}),
-                    endpointOverride: !!process.env.JEV_ENDPOINT,
                   }
                 : undefined
               return {

@@ -11,11 +11,16 @@
 import { afterAll, describe, expect, test } from "bun:test"
 
 const savedEnv = {
-  JEV_ENDPOINT: process.env.JEV_ENDPOINT,
   OPENCODE_BIN: process.env.OPENCODE_BIN,
   XDG_DATA_HOME: process.env.XDG_DATA_HOME,
 }
-process.env.JEV_ENDPOINT = "http://127.0.0.1:1/"
+// No JEV_ENDPOINT any more: a fetch stub failing like a refused port keeps
+// the deployment offline (discovery fails -> baked Console route; the init
+// ping fails -> judged features fault closed, no network).
+const OFFLINE_FETCH = globalThis.fetch
+globalThis.fetch = (async () => {
+  throw new Error("fetch failed: ECONNREFUSED")
+}) as unknown as typeof globalThis.fetch
 process.env.OPENCODE_BIN = "/bin/false"
 process.env.XDG_DATA_HOME = `/tmp/jev-background-${process.pid}`
 
@@ -122,6 +127,7 @@ afterAll(() => {
     if (value === undefined) delete process.env[key]
     else process.env[key] = value
   }
+  globalThis.fetch = OFFLINE_FETCH
 })
 
 describe("background-result wake on a routed session", () => {

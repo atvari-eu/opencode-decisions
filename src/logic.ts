@@ -4248,8 +4248,7 @@ export function parseDecisionIndex(json: unknown): Record<string, DecisionProvid
 // Credential pairing follows the same sources: Console ids use the Console
 // credential chain; host ids pair with their own integration entry (the CLI
 // auth-export store lists any logged-in integration, e.g. a provider's API
-// key added with `opencode auth login`). JEV_ENDPOINT overrides the endpoint
-// for every ref and skips the CLI store.
+// key added with `opencode auth login`).
 // ---------------------------------------------------------------------------
 
 export const CONSOLE_SYSTEMONE = "https://opencode.ai/inference/systemone/v1/systemone"
@@ -4260,6 +4259,9 @@ export interface DecisionProviderTarget {
   models: string[]
   names?: Record<string, string>
   name?: string
+  /** The provider record's settings.apiKey ({env:VAR} templates resolved),
+   * when the registry passes one. */
+  apiKey?: string
 }
 
 /** Decision models declared by OpenCode's provider registry, including custom
@@ -4281,6 +4283,10 @@ export function decisionProvidersFromRegistry(registry: unknown): DecisionProvid
     const id = typeof info?.id === "string" && info.id ? info.id : key
     const baseURL = info?.settings?.baseURL
     if (!id || typeof baseURL !== "string" || baseURL.trim() === "") continue
+    // An unresolved `${VAR}` placeholder (the host's own env-template
+    // convention) cannot become a judged endpoint: skip the provider instead
+    // of composing a URL that pings into an opaque diagnostic.
+    if (/\$\{[^}]*\}/.test(baseURL)) continue
     const rawModels = record?.models ?? info?.models
     const pairs: Array<[string, any]> = rawModels instanceof Map
       ? [...rawModels.entries()]
@@ -4298,12 +4304,17 @@ export function decisionProvidersFromRegistry(registry: unknown): DecisionProvid
       if (typeof model?.name === "string" && model.name) names[modelID] = model.name
     }
     if (models.length === 0) continue
+    const settings = info?.settings
+    const apiKey = resolveEnvTemplate(
+      settings && typeof settings === "object" ? (settings as any).apiKey : undefined,
+    )
     out.push({
       id,
       endpoint: systemoneRoute(baseURL),
       models,
       ...(Object.keys(names).length > 0 ? { names } : {}),
       ...(typeof info?.name === "string" && info.name ? { name: info.name } : {}),
+      ...(apiKey ? { apiKey } : {}),
     })
   }
   return out
@@ -4333,8 +4344,10 @@ export function systemoneRoute(baseURL: string): string {
 // -- credential chains ------------------------------------------------------
 
 export interface CredentialChain {
-  /** Env override names, in priority order. */
-  envKeys: string[]
+  /** An api key passed through the OpenCode provider registry (the
+   * provider record's `settings.apiKey`, `{env:VAR}` templates resolved);
+   * undefined means the chain starts at the CLI store. */
+  apiKey?: string
   /** Integration queried in `opencode auth export`; undefined means the
    * chain stops before the CLI store. Console ids always query the single
    * "opencode" integration; host ids query their own integration. */
@@ -4343,28 +4356,30 @@ export interface CredentialChain {
   legacyId: string | undefined
 }
 
-const GENERIC_ENV_KEYS = ["TYPESAFE_API_KEY"]
-
 /** Chain for a provider id (undefined = the default Console deployment).
  * Console ids use the Console credential (integration "opencode", the single
  * Console integration the V2 CLI exposes); configured provider ids pair with
  * their own integration of the same id. */
 export function credentialChain(providerID?: string): CredentialChain {
   if (!providerID || providerID === "opencode") {
-    return {
-      envKeys: GENERIC_ENV_KEYS.concat("OPENCODE_API_KEY"),
-      cliIntegration: "opencode",
-      legacyId: "opencode",
-    }
+    return { cliIntegration: "opencode", legacyId: "opencode" }
   }
   if (providerID === "opencode-go") {
-    return {
-      envKeys: ["OPENCODE_GO_API_KEY"],
-      cliIntegration: "opencode",
-      legacyId: "opencode-go",
-    }
+    return { cliIntegration: "opencode", legacyId: "opencode-go" }
   }
-  return { envKeys: GENERIC_ENV_KEYS, cliIntegration: providerID, legacyId: providerID }
+  return { cliIntegration: providerID, legacyId: providerID }
+}
+
+/** `{env:NAME}` placeholder in a provider's `settings.apiKey` (the OpenCode
+ * config convention); anything else is the literal value. Unresolvable
+ * placeholders yield undefined, so the chain simply falls through. */
+export function resolveEnvTemplate(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined
+  const match = /^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(value.trim())
+  if (!match) return value.trim() === "" ? undefined : value.trim()
+  const name = match[1]!
+  const resolved = process.env[name]
+  return typeof resolved === "string" && resolved.trim() !== "" ? resolved.trim() : undefined
 }
 
 /** Deployment fingerprint for config-change surfacing: endpoint + model
@@ -4494,14 +4509,14 @@ export function deployFaultText(
     case "no-credential":
       return {
         kind,
-        message: `no credential for ${host} - set the provider env key (see the credential chain in docs/provider.md: TYPESAFE_API_KEY / OPENCODE_API_KEY / OPENCODE_GO_API_KEY) or run \`opencode auth login\``,
-        surface: "jev: no credential for this deployment - set the provider env key or run `opencode auth login`",
+        message: `no credential for ${host} - set the provider's apiKey in the opencode config (settings.apiKey, optionally as "{env:VAR}") or run \`opencode auth login\``,
+        surface: "jev: no credential for this deployment - set the provider's apiKey in the opencode config or run `opencode auth login`",
       }
     case "no-endpoint":
       return {
         kind,
-        message: `no endpoint resolved for provider "${host}" - register the provider in the opencode config or set JEV_ENDPOINT${detailS}`,
-        surface: "jev: no endpoint resolved - register the provider or set JEV_ENDPOINT",
+        message: `no endpoint resolved for provider "${host}" - register the provider in the opencode config${detailS}`,
+        surface: "jev: no endpoint resolved - register the provider in the opencode config",
       }
     case "model":
       return {

@@ -13,7 +13,7 @@ describe("jevUserError", () => {
         "jev: 403 - OpenCode's free tier can only be used from within OpenCode. Download it at https://opencode.ai and keep building.",
       )?.title,
     ).toContain("free tier only works inside")
-    expect(jevUserError("jev: no credential (set TYPESAFE_API_KEY, ...)")?.title).toContain("no credential")
+    expect(jevUserError("jev: no credential (set the provider's apiKey, ...)")?.title).toContain("no credential")
     expect(jevUserError("jev: 401 - credential rejected")?.title).toContain("401")
     expect(jevUserError("jev: 422 - endpoint rejected the request")?.title).toContain("422")
     expect(jevUserError("free tier unavailable - sign in")?.title).toContain("free tier unavailable")

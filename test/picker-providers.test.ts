@@ -4,13 +4,14 @@
 // credential store (PATH is emptied so no CLI binary spawns, XDG_DATA_HOME
 // points at a fresh scratch dir so the db-backed store channel is empty).
 //
-// Simulated providers, each with its own System One route and key chain:
-//  - "opencode" (Console): decision catalog record at console.test, key
-//    OPENCODE_API_KEY
-//  - "opencode-go": decision rows on the Go models endpoint at go.test, key
-//    OPENCODE_GO_API_KEY
-//  - "otherp" (host-registered): decision catalog record at host.test, key
-//    TYPESAFE_API_KEY
+// Simulated providers, each with its own System One route and credential:
+//  - "opencode" (Console): decision catalog record at console.test; in this
+//    host no CLI store is reachable, so its refs ping but fail closed when
+//    judged - the no-credential scenario
+//  - "opencode-go": decision rows on the Go models endpoint at go.test, same
+//    no-credential story
+//  - "otherp" (host-registered): decision catalog record at host.test, its
+//    key passed through the registry as settings.apiKey "{env:HOST_TEST_KEY}"
 //
 // What the scenarios pin down:
 //  1. describe() lists every configured provider's models as "<provider>/<id>"
@@ -18,12 +19,10 @@
 //  2. a pinned ref pings and judges on that provider's route with that
 //     provider's key, and the request body carries the bare model id
 //  3. the judgment cache keys stay per (endpoint, model)
-//  4. a provider without a credential never appears
-//  5. a custom "models" option stays one flat list
-//  6. under JEV_ENDPOINT every ref keeps the override: the ref id goes in the
-//     request body verbatim and fails closed at the endpoint's own diagnostic
-//  7. the deployment's own prefix still targets the resolved deployment,
-//     including a custom URL deployment
+//  4. a provider without a credential is still listed but fails closed when
+//     judged
+//  5. a custom "models" option adds flat refs without hiding providers
+//  6. the deployment's own prefix still targets the resolved deployment
 
 import { afterAll, describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
@@ -76,7 +75,7 @@ const REGISTRY = [
   {
     id: "otherp",
     name: "Other Provider",
-    settings: { baseURL: "https://host.test/v1" },
+    settings: { baseURL: "https://host.test/v1", apiKey: "{env:HOST_TEST_KEY}" },
     models: {
       "jev-h1": { name: "Host One", type: "decision" },
       "jev-h2": { name: "Host Two", type: "decision" },
@@ -120,14 +119,6 @@ function stubFetch(): void {
       // toQuestionMap serializes questions keyed by id, not as an array.
       ping: body?.questions?.["deploy-check"] !== undefined,
     })
-    // The JEV_ENDPOINT override knows no provider-prefixed ids: it answers
-    // with the endpoint's own model diagnostic, fail-closed.
-    if (target.startsWith("https://override.test/") && String(body?.model ?? "").includes("/")) {
-      return new Response(JSON.stringify({ error: { message: "unknown model" } }), {
-        status: 400,
-        headers: { "content-type": "application/json" },
-      })
-    }
     return new Response(JSON.stringify({ answers: { q: "yes" } }), {
       status: 200,
       headers: { "content-type": "application/json" },
@@ -144,11 +135,8 @@ async function boot(options: Record<string, unknown> = {}, env: Record<string, s
   pinEnv({
     PATH: "",
     XDG_DATA_HOME: home,
-    JEV_ENDPOINT: undefined,
     OPENCODE_BIN: undefined,
-    OPENCODE_API_KEY: undefined,
-    OPENCODE_GO_API_KEY: undefined,
-    TYPESAFE_API_KEY: undefined,
+    HOST_TEST_KEY: undefined,
   })
   pinEnv(env)
   const storage = new Map<string, any>()
@@ -218,9 +206,7 @@ async function boot(options: Record<string, unknown> = {}, env: Record<string, s
 }
 
 const KEYS = {
-  OPENCODE_API_KEY: "console-key",
-  OPENCODE_GO_API_KEY: "go-key",
-  TYPESAFE_API_KEY: "host-key",
+  HOST_TEST_KEY: "host-key",
 }
 
 const JUDGE_QUESTIONS = [{ id: "q1", type: "noul", instructions: "Test judgment - not a real one." }]
@@ -282,36 +268,38 @@ describe("multi-provider /jev-models picker (fake host, no network)", () => {
       expect(again.fetches).toBe(0)
       expect(again.content.cached).toBe(true)
 
-      // The Go ref judges on the Go route with the Go key - never the
-      // Console key, and its cache key stays separate.
+      // The Go ref judges on the Go route - the ping rides it without a
+      // credential (the ping is a reachability check), but the judged call
+      // fails closed: this host has no CLI store to read.
       expect(await boot1.set({ sessionID: "ses_b", model: "opencode-go/jev-1.14" })).toEqual({ ok: true })
       expect(goPings().length).toBe(1)
-      expect(goPings()[0]!.auth).toBe("Bearer go-key")
+      expect(goPings()[0]!.auth).toBeUndefined()
       expect(goPings()[0]!.model).toBe("jev-1.14")
-      const goJudged = await judge(boot1.decide, "ses_b")
-      expect(goJudged.fetches).toBe(1)
-      const goCall = goPings().at(-1)!
-      expect(goCall.auth).toBe("Bearer go-key")
-      expect(goCall.model).toBe("jev-1.14")
-      expect(goCall.ping).toBe(false)
+      let thrown = ""
+      try {
+        await judge(boot1.decide, "ses_b")
+      } catch (err: any) {
+        thrown = String(err?.message ?? err)
+      }
+      expect(thrown).toContain("no credential")
 
       const cacheKeys = [...boot1.storage.keys()].filter((k) => k.startsWith("judgment/"))
-      expect(cacheKeys.length).toBe(2)
-      expect(new Set(cacheKeys).size).toBe(2)
+      expect(cacheKeys.length).toBe(1)
+      expect(new Set(cacheKeys).size).toBe(1)
     } finally {
       ;(stubFetch as any).restore()
     }
   })
 
   test("the deployment's own prefix still pings the resolved endpoint with the bare id", async () => {
-    const boot1 = await boot({}, { ...KEYS, TYPESAFE_API_KEY: undefined })
+    const boot1 = await boot({}, KEYS)
     try {
       const consolePings = () => FETCHES.filter((f) => f.url === "https://console.test/api/systemone")
       const before = consolePings().length
       expect(await boot1.set({ sessionID: "ses_own", model: "opencode/jev-c1" })).toEqual({ ok: true })
       expect(consolePings().length).toBe(before + 1)
       const ping = consolePings().at(-1)!
-      expect(ping.auth).toBe("Bearer console-key")
+      expect(ping.auth).toBeUndefined()
       expect(ping.model).toBe("jev-c1")
     } finally {
       ;(stubFetch as any).restore()
@@ -329,8 +317,8 @@ describe("multi-provider /jev-models picker (fake host, no network)", () => {
     }
   })
 
-  test("a provider without a credential is still listed, but cannot serve a judgment", async () => {
-    const boot1 = await boot({}, { ...KEYS, TYPESAFE_API_KEY: undefined })
+  test("a provider without a registry-passed key is still listed, but cannot serve a judgment", async () => {
+    const boot1 = await boot({}, {})
     try {
       const info = await boot1.describe({ sessionID: "ses_x" })
       expect(info.models.map((m: any) => m.id)).toContain("otherp/jev-h1")
@@ -356,24 +344,6 @@ describe("multi-provider /jev-models picker (fake host, no network)", () => {
       const info = await boot1.describe({ sessionID: "ses_x" })
       expect(info.models.map((m: any) => m.id)).toContain("jev-x")
       expect(info.models.map((m: any) => m.id)).toContain("otherp/jev-h1")
-    } finally {
-      ;(stubFetch as any).restore()
-    }
-  })
-
-  test("under JEV_ENDPOINT every ref keeps the override and fails closed", async () => {
-    const boot1 = await boot(
-      {},
-      { ...KEYS, JEV_ENDPOINT: "https://override.test/v1/systemone" },
-    )
-    try {
-      // The ref is sent verbatim; the endpoint's own model diagnostic is the
-      // failure, never a silently wrong route.
-      const result = await boot1.set({ sessionID: "ses_d", model: "otherp/jev-h1" })
-      expect(result.ok).toBe(false)
-      const refPing = FETCHES.filter((f) => f.url === "https://override.test/v1/systemone" && f.model === "otherp/jev-h1")
-      expect(refPing.length).toBe(1)
-      expect(refPing[0]!.ping).toBe(true)
     } finally {
       ;(stubFetch as any).restore()
     }

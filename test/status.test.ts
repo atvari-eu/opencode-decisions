@@ -143,7 +143,6 @@ describe("statusSections", () => {
           source: "cli-store",
           type: "oauth",
           expires: "2026-11-04T12:00:00.000Z",
-          endpointOverride: false,
         },
         health: { ok: true, events: true, checkedAt: "2026-11-04T11:00:00.000Z" },
         pools: [

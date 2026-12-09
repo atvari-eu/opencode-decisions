@@ -17,11 +17,16 @@
 import { afterAll, describe, expect, test } from "bun:test"
 
 const savedEnv = {
-  JEV_ENDPOINT: process.env.JEV_ENDPOINT,
   OPENCODE_BIN: process.env.OPENCODE_BIN,
   XDG_DATA_HOME: process.env.XDG_DATA_HOME,
 }
-process.env.JEV_ENDPOINT = "http://127.0.0.1:1/"
+// No JEV_ENDPOINT any more: a fetch stub failing like a refused port keeps
+// the deployment offline (discovery fails -> baked Console route; the init
+// ping fails -> judged features fault closed, no network).
+const OFFLINE_FETCH = globalThis.fetch
+globalThis.fetch = (async () => {
+  throw new Error("fetch failed: ECONNREFUSED")
+}) as unknown as typeof globalThis.fetch
 process.env.OPENCODE_BIN = "/bin/false"
 process.env.XDG_DATA_HOME = `/tmp/jev-gate-${process.pid}`
 
@@ -142,6 +147,7 @@ afterAll(() => {
     if (value === undefined) delete process.env[key]
     else process.env[key] = value
   }
+  globalThis.fetch = OFFLINE_FETCH
 })
 
 describe("routing respects the host's enabled providers", () => {
@@ -227,7 +233,10 @@ describe("routing respects the host's enabled providers", () => {
       makeHost({
         providerList: () => {
           reads += 1
-          if (reads === 1) return [{ id: "opencode", activation: "disabled" }]
+          // the discovery read at setup also counts: keep the registry
+          // decidable (opencode disabled) until the gate itself re-reads it,
+          // then let the read fail
+          if (reads <= 2) return [{ id: "opencode", activation: "disabled" }]
           throw new Error("registry temporarily unavailable")
         },
       }),

@@ -4,7 +4,7 @@
 // host - no judged fetch is stubbed anywhere.
 //
 // Opt-in: bun test runs hermetically by default. Run these with
-//   JEV_LIVE=1 [JEV_ENDPOINT=...] [TYPESAFE_API_KEY / OPENCODE_API_KEY=...] bun test ./test/route-live.test.ts
+//   JEV_LIVE=1 [an `opencode auth login` session] bun test ./test/route-live.test.ts
 // Without JEV_LIVE every test below is skipped and `plugin` is never
 // imported, so no credential store is touched at all.
 //

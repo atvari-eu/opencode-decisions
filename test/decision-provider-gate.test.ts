@@ -31,7 +31,7 @@ const REGISTRY = [
     id: "local",
     name: "Local",
     activation: "disabled",
-    settings: { baseURL: "http://127.0.0.1:8080/v1" },
+    settings: { baseURL: "http://127.0.0.1:8080/v1", apiKey: "local-key" },
     models: {
       "Laya-421M": { name: "Laya 421M", type: "decision" },
       "Kev-4B": { name: "Kev 4B", type: "decision" },
@@ -65,10 +65,7 @@ async function boot(options: Record<string, unknown> = {}) {
   pinEnv({
     PATH: "",
     XDG_DATA_HOME: home,
-    JEV_ENDPOINT: undefined,
     OPENCODE_BIN: undefined,
-    OPENCODE_API_KEY: undefined,
-    TYPESAFE_API_KEY: "local-key",
   })
   const storage = new Map<string, any>()
   const registeredTools: any[] = []

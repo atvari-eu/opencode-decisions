@@ -8,8 +8,8 @@
 // primary's diagnostic" has to hold while the primary cools down.
 //
 // The fakeHost copy (test/provider-late.test.ts) is a minimal host: storage,
-// session, event, model and transform namespaces; the endpoint comes from
-// JEV_ENDPOINT so the provider registry is never consulted.
+// session, event, model and transform namespaces; a "local" registry provider
+// passes endpoint and apiKey, so the bare model ids judge through its ref.
 
 import { afterAll, describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
@@ -82,7 +82,18 @@ function fakeHost() {
       get: async () => {
         throw new Error("Provider not found: none")
       },
-      list: async () => ({ data: [] }),
+      list: async () => ({
+        data: [
+          {
+            id: "local",
+            settings: { baseURL: "http://127.0.0.1:8792/v1", apiKey: "test-key" },
+            models: {
+              "jev-primary": { name: "Primary", type: "decision" },
+              "jev-fb": { name: "Fallback", type: "decision" },
+            },
+          },
+        ],
+      }),
       transform: async (fn: any) => {
         await fn(makeEditor())
       },
@@ -108,8 +119,8 @@ function fakeHost() {
 
   const ctx: any = {
     options: {
-      model: "jev-primary",
-      fallbacks: ["jev-fb"],
+      model: "local/jev-primary",
+      fallbacks: ["local/jev-fb"],
       screen: { enabled: true, mode: "annotate", tools: "all" },
     },
     location: { directory: "/tmp/jevtest" },
@@ -134,8 +145,6 @@ describe("fallback chain across judged calls (host runtime)", () => {
       PATH: "",
       HOME: home,
       XDG_DATA_HOME: home,
-      TYPESAFE_API_KEY: "test-key",
-      JEV_ENDPOINT: "http://127.0.0.1:8787",
       OPENCODE_BIN: undefined,
     })
     const judgedByModel: Record<string, number> = {}

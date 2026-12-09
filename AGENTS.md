@@ -170,18 +170,19 @@ them here.
 - The end-user CLI binary may be `opencode2` (localhost wrapper) rather than
   `opencode`; the credential loader tries `OPENCODE_BIN` → `opencode` →
   `opencode2` in that order. Keep that fallback list intact.
-- There is no `provider` plugin option. `JEV_ENDPOINT` overrides every
-  ref; otherwise a full `<provider>/<id>` ref resolves through the live
+- There is no `provider` plugin option and no `JEV_ENDPOINT`. A full
+  `<provider>/<id>` ref resolves through the live
   OpenCode provider registry (`provider.list` → `settings.baseURL` +
   `/systemone` suffix), and bare ids use the Console System One route.
   Decision models are the registry models typed `decision`, including
   custom providers; every configured provider is offered in `/jev-models`
   and the routing allowlist never filters that picker. Discovery is
   re-read on picker/judged paths because config providers register after
-  user plugin setup. Credential chains derive from the ref's provider id
-  (CLI store integration "opencode" for Console, the provider's own
-  integration e.g. from `opencode auth login` for configured ids; skipped
-  wholesale while JEV_ENDPOINT is set). The init ping
+  user plugin setup. Credential chains derive from the ref's provider id:
+  the registry-passed `settings.apiKey` (`{env:VAR}` templates resolved)
+  outranks the CLI store (integration "opencode" for Console, the
+  provider's own integration e.g. from `opencode auth login` for configured
+  ids), then the legacy auth.json entry. No env keys are read. The init ping
   (one noul question) verifies the model; faults fail every judged call
   closed via the cachedJudge gate and surface `[jev-config-error]`
   (once per config change) / `[jev-error]` (per failed call; the same

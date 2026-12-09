@@ -9,12 +9,16 @@
 // passes only when provenance comes from the live selection plus a pin every
 // plugin switch records.
 //
-// The judge endpoint is a refused port (fast failure, no network), so routing
-// recovers through the last-resort switch, never a verdict.
+// The judge endpoint fails like a refused port (fast local fetch throw, no
+// network), so routing recovers through the last-resort switch, never a
+// verdict.
 
 import { afterAll, describe, expect, test } from "bun:test"
 
-process.env.JEV_ENDPOINT = "http://127.0.0.1:1/"
+const OFFLINE_FETCH = globalThis.fetch
+globalThis.fetch = (async () => {
+  throw new Error("fetch failed: ECONNREFUSED")
+}) as unknown as typeof globalThis.fetch
 process.env.OPENCODE_BIN = "/bin/false"
 process.env.XDG_DATA_HOME = `/tmp/jev-nostore-${process.pid}`
 
@@ -197,7 +201,7 @@ const atRest = (host: ReturnType<typeof makeHost>): boolean =>
 
 afterAll(() => {
   for (const stop of cleanups) stop()
-  delete process.env.JEV_ENDPOINT
+  globalThis.fetch = OFFLINE_FETCH
   delete process.env.OPENCODE_BIN
 })
 

@@ -2,7 +2,7 @@
 
 Judgments run on a System One deployment. Any model in the System One family works (`jev-1.13` and `jev-1.13-free` are the Console defaults). There is no `provider` plugin option any more: the model id carries the deployment.
 
-- **Full refs** (`<provider>/<id>`) are resolved through the live OpenCode provider registry. A provider declared in `opencode.json(c)` supplies `settings.baseURL`; the plugin joins it with `/systemone` (appended unless already present) and uses the models whose `type` is `decision`. Custom local deployments work this way with no plugin option to keep in sync:
+- **Full refs** (`<provider>/<id>`) are resolved through the live OpenCode provider registry. A provider declared in `opencode.json(c)` supplies `settings.baseURL`; the plugin joins it with `/systemone` (appended unless already present) and uses the models whose `type` is `decision`. Its `settings.apiKey` (optionally `"apiKey": "{env:VAR}"`) is the credential. Custom local deployments work this way with no plugin option to keep in sync:
 
 ```jsonc
 {
@@ -11,7 +11,7 @@ Judgments run on a System One deployment. Any model in the System One family wor
     "local": {
       "name": "Local",
       "package": "@opencode/ai/providers/openai-compatible",
-      "settings": { "baseURL": "http://127.0.0.1:8080/v1" },
+      "settings": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "anything" },
       "models": {
         "Laya-421M": { "name": "Laya 421M", "type": "decision" },
         "Kev-4B": { "name": "Kev 4B", "type": "decision" }
@@ -27,10 +27,9 @@ Judgments run on a System One deployment. Any model in the System One family wor
 }
 ```
 
-Decision models are discovered from the provider registry and the models.dev `type=decision` catalog; a config change is picked up on the next registry read (the picker and each judged call re-read it). A provider with no resolvable credential is still listed, but its judged calls fail closed. `type: "decision"` also keeps a decision-only model out of OpenCode's own `/models` chat picker.
+Decision models are discovered from the provider registry and the models.dev `type=decision` catalog; a config change is picked up on the next registry read (the picker and each judged call re-read it). A provider with no resolvable credential is still listed, but its judged calls fail closed. A `baseURL` that still contains an unresolved `${VAR}` env placeholder is skipped entirely (fail closed), mirroring OpenCode's own error for such chat providers. `type: "decision"` also keeps a decision-only model out of OpenCode's own `/models` chat picker.
 
 - **`opencode`** and **`opencode-go`** are the built-in Console profiles. Their System One route comes from the decision catalog (baked product route as last resort), not from the chat `baseURL`.
-- **`JEV_ENDPOINT`** overrides every ref and skips the provider registry and CLI credential store. Use it for a direct endpoint; the full ref is sent verbatim as the model id.
 - **Bare ids** judge on the default Console deployment.
 
 Anything else is a fault: an unregistered provider id, unreachable endpoint, or unverifiable model fails all judged features closed with the deployment's own diagnostic, never a silently guessed endpoint and never a fallback to another provider.
@@ -55,12 +54,12 @@ Anything else is a fault: an unregistered provider id, unreachable endpoint, or 
 
 Resolved per deployment from the provider id (the key is never logged or persisted):
 
-1. **Env** - `TYPESAFE_API_KEY` (configured provider ids and explicit endpoints), `OPENCODE_API_KEY` (Console), `OPENCODE_GO_API_KEY` (opencode-go).
-2. **The OpenCode CLI credential store** - an API key or active OAuth session; Console profiles read the single `opencode` integration, configured provider ids read their own integration (`opencode auth login <provider-id>`). Re-read once when the endpoint rejects a cached key as expired/revoked/invalid. Skipped while `JEV_ENDPOINT` is set.
+1. **The provider registry** - the provider record's `settings.apiKey`, with `{env:VAR}` templates resolved against the OpenCode server's environment. This is the operator's own configuration for exactly that provider, so it outranks the shared stores.
+2. **The OpenCode CLI credential store** - an API key or active OAuth session; Console profiles read the single `opencode` integration, configured provider ids read their own integration (`opencode auth login <provider-id>`). Re-read once when the endpoint rejects a cached key as expired/revoked/invalid.
 3. **The legacy auth store** (`~/.local/share/opencode/auth.json`) - V1 installs and hand-planted keys; the V2 CLI no longer updates it.
 
 - `JEV_MODEL` sets the default judgment model (`opencode/jev-1.13-free`); the plugin's `model` option wins over the env, the env over the default. `fallbacks` extends that default into an ordered chain.
-- A missing key or failed call never produces a "successful" judgment: screen marks `unavailable`, tools throw. Endpoint diagnostics surface as themselves: 401 = credential rejection, 402 = lack of funds, 403 = pairing or free-tier gate. The `fallbacks` chain never changes credentials, and there is no fallback chain between deployments. A local server that needs no key still requires a non-empty `TYPESAFE_API_KEY` placeholder for judged calls.
+- A missing key or failed call never produces a "successful" judgment: screen marks `unavailable`, tools throw. Endpoint diagnostics surface as themselves: 401 = credential rejection, 402 = lack of funds, 403 = pairing or free-tier gate. The `fallbacks` chain never changes credentials, and there is no fallback chain between deployments. A local server that ignores authentication still needs a `settings.apiKey` value (any non-empty placeholder) for judged calls.
 
 ## Deployment verification & errors
 

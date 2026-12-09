@@ -70,12 +70,10 @@ export interface JevStatusSession {
 
 /** How the last judged call authenticated. Provenance only, never material. */
 export interface JevStatusAuth {
-  source: "env" | "cli-store" | "auth-json" | "none"
+  source: "registry" | "cli-store" | "auth-json" | "none"
   type?: "key" | "oauth"
   /** OAuth session expiry, ISO timestamp, when the store exposes one. */
   expires?: string
-  /** JEV_ENDPOINT is set, so the CLI credential store is skipped. */
-  endpointOverride: boolean
 }
 
 /** The default cut's routing window ranked by each source axis, for the
@@ -258,12 +256,11 @@ const methods = {
         auth: {
           type: "object",
           properties: {
-            source: { type: "string", enum: ["env", "cli-store", "auth-json", "none"] },
+            source: { type: "string", enum: ["registry", "cli-store", "auth-json", "none"] },
             type: { type: "string", enum: ["key", "oauth"] },
             expires: STRING,
-            endpointOverride: { type: "boolean" },
           },
-          required: ["source", "endpointOverride"],
+          required: ["source"],
           additionalProperties: false,
         },
         health: {
