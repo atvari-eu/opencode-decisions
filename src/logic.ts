@@ -3858,7 +3858,10 @@ export function jevUserError(message: unknown): JevUserError | undefined {
     return { title: "jev: System One account has no funds (402) - top up in the OpenCode Console" }
   }
   if (/no credential/i.test(text)) {
-    return { title: "jev: no credential - run `opencode auth login` to sign in to the Console" }
+    return {
+      title:
+        "jev: no credential - set the provider's apiKey in the opencode config or run `opencode auth login` to sign in",
+    }
   }
   // The legacy auth.json key shadowing the live Console session (marker
   // text rides the 401 message from the judge, judge-side) - checked before
