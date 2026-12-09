@@ -4,17 +4,20 @@
 // change while the dialog is open. Solid signals drive every row; the host
 // dialog only supplies focus, chrome and close handling.
 //
-// Layout follows the built-in /models picker: group headers separated by one
-// blank row, model rows aligned with their header, a favorite asterisk on the
-// right in the dialog surface's formfield color, a leading current-model marker, and the
-// provider name inline after the model name while filtering (where group
-// headers disappear).
+// Layout follows the built-in /models picker: bold group headers separated by
+// one blank row, full-width model rows with a one-column gutter (the selected
+// bar in the dialog surface's formfield focus color), a leading current-model
+// marker, a favorite asterisk on the right in the formfield color, and the
+// provider name inline after the model name while filtering or in Favorites
+// and Recent.
 // Keyboard handling rides a modal keymap layer, the same surface the host's
 // own picker uses: up/ctrl+p and down/ctrl+n move (wrapping like the built-in),
 // pageup/pagedown jump ten, home/end jump to the ends, enter picks and escape
-// closes, ctrl+f toggles the highlighted favorite, ctrl+r clears the pin. A
-// focused input owns the filter text.
+// closes, ctrl+f toggles the highlighted favorite, ctrl+r clears the pin and
+// ctrl+a opens the host's connect-integration list. A focused input owns the
+// filter text.
 import { createEffect, createSignal } from "solid-js"
+import { TextAttributes } from "@opentui/core"
 import {
   pickerFavoriteLabel,
   pickerRows,
@@ -28,6 +31,8 @@ export interface ModelsDialogTokens {
   readonly text?: any
   readonly activeBackground?: any
   readonly activeText?: any
+  readonly activeGutter?: any
+  readonly footerBackground?: any
 }
 
 export interface ModelsDialogProps {
@@ -168,6 +173,12 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
         { id: "jev.models.close", title: "Close dialog", bind: "escape", run: () => finish(undefined) },
         { id: "jev.models.favorite", title: "Toggle favorite", bind: "ctrl+f", run: toggleFavorite },
         { id: "jev.models.reset", title: "Reset pin", bind: "ctrl+r", enabled: () => props.canReset, run: reset },
+        {
+          id: "jev.models.connect",
+          title: "Connect integration",
+          bind: "ctrl+a",
+          run: () => context?.keymap?.dispatch?.("provider.connect"),
+        },
       ],
     }))
 
@@ -181,11 +192,11 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
       }
     }
     const [favHover, setFavHover] = createSignal(false)
-    const [resetHover, setResetHover] = createSignal(false)
+    const [connectHover, setConnectHover] = createSignal(false)
 
     return (
       <box flexDirection="column" width="100%" paddingTop={1} paddingLeft={3} paddingRight={3} paddingBottom={1}>
-        <box flexShrink={0} flexDirection="row" marginBottom={1}>
+        <box flexShrink={0} flexDirection="row" marginBottom={1} paddingLeft={1}>
           <input
             focused
             flexGrow={1}
@@ -248,7 +259,7 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
               if (row.kind === "header") {
                 return (
                   <box paddingLeft={4}>
-                    <text fg={props.tokens.muted} selectable={false}>
+                    <text fg={props.tokens.muted} selectable={false} attributes={TextAttributes.BOLD}>
                       {row.label}
                     </text>
                   </box>
@@ -279,7 +290,7 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
                     flexShrink={0}
                     width={1}
                     selectable={false}
-                    fg={isActive ? props.tokens.activeBackground : undefined}
+                    fg={isActive ? props.tokens.activeGutter ?? props.tokens.activeBackground : undefined}
                   >
                     {isActive ? "┃" : " "}
                   </text>
@@ -288,7 +299,7 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
                     flexDirection="row"
                     gap={1}
                     paddingLeft={row.current ? 1 : 3}
-                    paddingRight={4}
+                    paddingRight={3}
                     backgroundColor={isActive ? props.tokens.activeBackground : undefined}
                   >
                     {row.current && (
@@ -327,8 +338,29 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
           marginRight={-3}
           paddingLeft={2}
           paddingRight={2}
+          paddingTop={1}
+          paddingBottom={1}
+          backgroundColor={props.tokens.footerBackground}
         >
-          <box flexDirection="row" gap={1} flexShrink={0}>
+          <box flexDirection="row" flexShrink={0}>
+            <box
+              flexShrink={0}
+              paddingLeft={1}
+              paddingRight={1}
+              backgroundColor={connectHover() ? props.tokens.activeBackground : undefined}
+              onMouseOver={() => setConnectHover(true)}
+              onMouseOut={() => setConnectHover(false)}
+              onMouseUp={() => context?.keymap?.dispatch?.("provider.connect")}
+            >
+              <text selectable={false}>
+                <span>{"connect integration"}</span>
+                <span style={{ fg: props.tokens.muted }}>
+                  {` ${keyLabel("jev.models.connect", "ctrl+a")}`}
+                </span>
+              </text>
+            </box>
+          </box>
+          <box flexDirection="row" flexShrink={0}>
             <box
               flexShrink={0}
               paddingLeft={1}
@@ -338,29 +370,14 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
               onMouseOut={() => setFavHover(false)}
               onMouseUp={toggleFavorite}
             >
-              <text fg={props.tokens.text} selectable={false}>
-                {`${keyLabel("jev.models.favorite", "ctrl+f")} ${pickerFavoriteLabel(active(), favorites())}`}
+              <text selectable={false}>
+                <span>{pickerFavoriteLabel(active(), favorites())}</span>
+                <span style={{ fg: props.tokens.muted }}>
+                  {` ${keyLabel("jev.models.favorite", "ctrl+f")}`}
+                </span>
               </text>
             </box>
-            <text fg={props.tokens.muted} selectable={false}>
-              {"enter pick · ↑↓ move"}
-            </text>
           </box>
-          {props.canReset && (
-            <box
-              flexShrink={0}
-              paddingLeft={1}
-              paddingRight={1}
-              backgroundColor={resetHover() ? props.tokens.activeBackground : undefined}
-              onMouseOver={() => setResetHover(true)}
-              onMouseOut={() => setResetHover(false)}
-              onMouseUp={reset}
-            >
-              <text fg={props.tokens.text} selectable={false}>
-                {`${keyLabel("jev.models.reset", "ctrl+r")} reset`}
-              </text>
-            </box>
-          )}
         </box>
       </box>
     )

@@ -751,6 +751,8 @@ export default {
               text: surface?.text?.base ?? theme?.text?.base,
               activeBackground: surface?.background?.action?.primary?.focused ?? theme?.background?.action?.primary?.focused,
               activeText: surface?.text?.action?.primary?.focused ?? theme?.text?.action?.primary?.focused,
+              activeGutter: surface?.text?.formfield?.focused ?? theme?.text?.formfield?.focused,
+              footerBackground: surface?.background?.raised?.high ?? theme?.background?.raised?.high,
             },
             onReset: () => resetPin(jev, sessionID),
             onToast: (message, variant) => toastOf(message, variant ?? "info"),
