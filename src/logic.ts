@@ -169,6 +169,74 @@ export interface QuestionLike {
   criteria?: Record<string, string> | string[]
 }
 
+/** The three judgment kinds every typed tool accepts. One source of truth for
+ * the chat-mode schemas, the Code Mode schema, and runtime validation. */
+export const QUESTION_TYPES = ["noul", "choice", "score"] as const
+
+/** The `decide` tool's Code Mode form: short prose and compact schemas instead
+ * of the chat-mode guidance, plus the probability map it returns. */
+export function decideCodemodeShape(): {
+  description: string
+  input: Record<string, unknown>
+  output: Record<string, unknown>
+} {
+  return {
+    description: "Ask typed noul/choice/score questions about a state; returns probabilities",
+    input: {
+      type: "object",
+      properties: {
+        summary: { type: "string" },
+        state: { type: "object", additionalProperties: { type: "string" } },
+        questions: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              type: { type: "string", enum: [...QUESTION_TYPES] },
+              instructions: { type: "string" },
+              criteria: {
+                oneOf: [
+                  { type: "object", additionalProperties: { type: "string" } },
+                  { type: "array", items: { type: "string" }, minItems: 2, maxItems: 10 },
+                ],
+              },
+            },
+            required: ["id", "type", "instructions"],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ["summary", "state", "questions"],
+      additionalProperties: false,
+    },
+    output: {
+      type: "object",
+      properties: {
+        answers: {
+          type: "object",
+          additionalProperties: {
+            type: "object",
+            properties: { noul: { type: "number" } },
+          },
+        },
+      },
+      required: ["answers"],
+    },
+  }
+}
+
+/** OpenCode 2.4.0 added per-tool Code Mode description/input/output overrides.
+ * Older hosts only understand the boolean and would reject an object tool, so
+ * registration keeps the boolean form there. */
+export function supportsCodemodeOverrides(version: string | undefined): boolean {
+  const match = /^(\d+)\.(\d+)(?:\.|$)/.exec(version ?? "")
+  if (!match) return false
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  return major > 2 || (major === 2 && minor >= 4)
+}
+
 /** Translate this plugin's question shape to the OpenCode host decision API.
  * `noul` is the host's `predicate`; choice criteria (value -> description) and
  * score criteria (ordered labels) become arrays. Anything the public host

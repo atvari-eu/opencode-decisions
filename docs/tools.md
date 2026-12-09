@@ -12,6 +12,8 @@ Registered with `"tools": true` (default):
 
 Every judgment shows as its own tool row (`Running jev_decide…`) in the timeline, and the tool descriptions carry the when-to-call guidance - screening, claim verification, ranking, bounded choices, scoring, and self-contained classification questions - plus skip rules and confidence thresholds. No companion skill is needed.
 
+In Code Mode, `jev_decide` is projected with its own short description and compact input/output schemas (a probability map), so scripting an agent does not carry the chat-mode prose. On OpenCode hosts older than 2.4.0 it keeps the plain boolean Code Mode form. The other judgment tools stay out of Code Mode: their outputs are large objects meant for the model, not for scripts.
+
 ### `jev_screen` input/output
 
 Inputs: `summary` (one line naming what is screened), `content` (the untrusted text, verbatim), and an optional `source` (origin echoed in the report).

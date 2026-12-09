@@ -181,6 +181,9 @@ import {
   resolveEffortMode,
   withoutSharedPool,
   CONSOLE_SYSTEMONE,
+  QUESTION_TYPES,
+  decideCodemodeShape,
+  supportsCodemodeOverrides,
   credentialChain,
   systemoneRoute,
   secretPath,
@@ -256,11 +259,12 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 
 const CONSOLE_ENDPOINT = CONSOLE_SYSTEMONE
+const DECIDE_CODEMODE = decideCodemodeShape()
 
-type QuestionType = "noul" | "choice" | "score"
+type QuestionType = (typeof QUESTION_TYPES)[number]
 
 function assertQuestionType(value: unknown): QuestionType {
-  if (value === "noul" || value === "choice" || value === "score") return value
+  if (QUESTION_TYPES.includes(value as QuestionType)) return value as QuestionType
   throw new Error(`invalid question type: ${String(value)}`)
 }
 
@@ -4934,7 +4938,7 @@ export default Plugin.define({
                   type: "object",
                   properties: {
                     id: { type: "string" },
-                    type: { type: "string", enum: ["noul", "choice", "score"] },
+                    type: { type: "string", enum: [...QUESTION_TYPES] },
                     instructions: {
                       type: "string",
                       description: "The judgment to make; complete meaning, no reference to ids.",
@@ -4956,7 +4960,12 @@ export default Plugin.define({
             required: ["summary", "state", "questions"],
             additionalProperties: false,
           },
-          options: { namespace: "jev", codemode: false },
+          options: {
+            namespace: "jev",
+            ...(supportsCodemodeOverrides((ctx as any).app?.version)
+              ? { codemode: DECIDE_CODEMODE }
+              : { codemode: true }),
+          },
           execute: async (input: DecideInput, context: ToolContext) => {
             const { reply, cached } = await cachedJudge(
               input.questions,
@@ -5055,7 +5064,7 @@ export default Plugin.define({
               question: {
                 type: "object",
                 properties: {
-                  type: { type: "string", enum: ["noul", "choice", "score"] },
+                  type: { type: "string", enum: [...QUESTION_TYPES] },
                   instructions: { type: "string" },
                   criteria: {
                     oneOf: [
