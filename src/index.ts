@@ -575,7 +575,7 @@ async function discoverDecisionProviders(ctx: any, quiet = false): Promise<void>
   } catch {
     registry = undefined
   }
-  for (const target of decisionProvidersFromRegistry(registry)) {
+  for (const target of decisionProvidersFromRegistry(registry, process.env)) {
     if (target.id === "opencode" || target.id === "opencode-go") continue
     found.set(target.id, {
       endpoint: target.endpoint,

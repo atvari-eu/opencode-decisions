@@ -20,6 +20,10 @@ import {
   systemoneRoute,
 } from "../src/logic"
 
+// logic.ts stays pure: the caller supplies the environment for {env:VAR}.
+const fromRegistry = (registry: unknown) => decisionProvidersFromRegistry(registry, process.env)
+const fromTemplate = (value: unknown) => resolveEnvTemplate(value, process.env)
+
 describe("decisionProvidersFromRegistry", () => {
   const local = {
     id: "local",
@@ -33,7 +37,7 @@ describe("decisionProvidersFromRegistry", () => {
   }
 
   test("custom providers keep only decision-typed models and derive /systemone", () => {
-    expect(decisionProvidersFromRegistry([local])).toEqual([
+    expect(fromRegistry([local])).toEqual([
       {
         id: "local",
         endpoint: "http://127.0.0.1:8080/v1/systemone",
@@ -48,7 +52,7 @@ describe("decisionProvidersFromRegistry", () => {
     process.env.JEV_TEMPLATE_PROBE = "resolved-key"
     try {
       expect(
-        decisionProvidersFromRegistry([
+        fromRegistry([
           {
             id: "local",
             settings: { baseURL: "http://127.0.0.1:8080/v1", apiKey: "{env:JEV_TEMPLATE_PROBE}" },
@@ -81,7 +85,7 @@ describe("decisionProvidersFromRegistry", () => {
       ["chat", { id: "chat", type: "chat" }],
     ])
     expect(
-      decisionProvidersFromRegistry({
+      fromRegistry({
         data: [{ id: "local", provider: { name: "Local", settings: { baseURL: "http://127.0.0.1:8080/v1" } }, models }],
       }),
     ).toEqual([
@@ -95,16 +99,16 @@ describe("decisionProvidersFromRegistry", () => {
   })
 
   test("providers without a baseURL or decision models are skipped", () => {
-    expect(decisionProvidersFromRegistry([{ id: "local", models: local.models }])).toEqual([])
+    expect(fromRegistry([{ id: "local", models: local.models }])).toEqual([])
     expect(
-      decisionProvidersFromRegistry([{ id: "local", settings: local.settings, models: { chat: { type: "chat" } } }]),
+      fromRegistry([{ id: "local", settings: local.settings, models: { chat: { type: "chat" } } }]),
     ).toEqual([])
-    expect(decisionProvidersFromRegistry(undefined)).toEqual([])
+    expect(fromRegistry(undefined)).toEqual([])
   })
 
   test("a baseURL with an unresolved ${VAR} placeholder is skipped", () => {
     expect(
-      decisionProvidersFromRegistry([
+      fromRegistry([
         {
           id: "local",
           settings: { baseURL: "https://api.example.com/accounts/${EXAMPLE_ACCOUNT_ID}/v1" },
@@ -288,22 +292,22 @@ describe("credentialChain", () => {
 
 describe("resolveEnvTemplate", () => {
   test("a literal key passes through, {env:VAR} resolves from the environment", () => {
-    expect(resolveEnvTemplate("literal-key")).toBe("literal-key")
+    expect(fromTemplate("literal-key")).toBe("literal-key")
     process.env.JEV_TEMPLATE_PROBE = "resolved-key"
     try {
-      expect(resolveEnvTemplate("{env:JEV_TEMPLATE_PROBE}")).toBe("resolved-key")
-      expect(resolveEnvTemplate(" {env:JEV_TEMPLATE_PROBE} ")).toBe("resolved-key")
-      expect(resolveEnvTemplate("{env:JEV_TEMPLATE_UNSET_PROBE}")).toBeUndefined()
+      expect(fromTemplate("{env:JEV_TEMPLATE_PROBE}")).toBe("resolved-key")
+      expect(fromTemplate(" {env:JEV_TEMPLATE_PROBE} ")).toBe("resolved-key")
+      expect(fromTemplate("{env:JEV_TEMPLATE_UNSET_PROBE}")).toBeUndefined()
     } finally {
       delete process.env.JEV_TEMPLATE_PROBE
     }
   })
 
   test("empty, non-string and non-template-brace values yield nothing or literal", () => {
-    expect(resolveEnvTemplate("")).toBeUndefined()
-    expect(resolveEnvTemplate(undefined)).toBeUndefined()
-    expect(resolveEnvTemplate("not a template")).toBe("not a template")
-    expect(resolveEnvTemplate("{env:}")).toBe("{env:}")
+    expect(fromTemplate("")).toBeUndefined()
+    expect(fromTemplate(undefined)).toBeUndefined()
+    expect(fromTemplate("not a template")).toBe("not a template")
+    expect(fromTemplate("{env:}")).toBe("{env:}")
   })
 })
 

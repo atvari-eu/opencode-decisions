@@ -4578,7 +4578,10 @@ export interface DecisionProviderTarget {
  * ProviderRecord.provider and flat entries, and models held as a map, object
  * or array. Only entries typed "decision" count; a provider without a baseURL
  * or decision models is skipped. */
-export function decisionProvidersFromRegistry(registry: unknown): DecisionProviderTarget[] {
+export function decisionProvidersFromRegistry(
+  registry: unknown,
+  env: Record<string, string | undefined>,
+): DecisionProviderTarget[] {
   const raw = unwrapEnvelope(registry)
   const entries: Array<[string, any]> = Array.isArray(raw)
     ? raw.map((entry: any) => [typeof entry?.id === "string" ? entry.id : "", entry])
@@ -4616,6 +4619,7 @@ export function decisionProvidersFromRegistry(registry: unknown): DecisionProvid
     const settings = info?.settings
     const apiKey = resolveEnvTemplate(
       settings && typeof settings === "object" ? (settings as any).apiKey : undefined,
+      env,
     )
     out.push({
       id,
@@ -4680,12 +4684,15 @@ export function credentialChain(providerID?: string): CredentialChain {
 /** `{env:NAME}` placeholder in a provider's `settings.apiKey` (the OpenCode
  * config convention); anything else is the literal value. Unresolvable
  * placeholders yield undefined, so the chain simply falls through. */
-export function resolveEnvTemplate(value: unknown): string | undefined {
+export function resolveEnvTemplate(
+  value: unknown,
+  env: Record<string, string | undefined>,
+): string | undefined {
   if (typeof value !== "string") return undefined
   const match = /^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(value.trim())
   if (!match) return value.trim() === "" ? undefined : value.trim()
   const name = match[1]!
-  const resolved = process.env[name]
+  const resolved = env[name]
   return typeof resolved === "string" && resolved.trim() !== "" ? resolved.trim() : undefined
 }
 
