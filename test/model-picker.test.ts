@@ -57,6 +57,19 @@ describe("/jev-models dialog rows", () => {
     expect(pickerRows(models, [], [], "", "no such model")).toEqual([])
   })
 
+  test("favorites, recent and search hits carry the muted provider inline", () => {
+    const rows = pickerRows(models, ["opencode/beta"], ["opencode-go/alpha"], "")
+    const inline = rows.flatMap((row) =>
+      row.kind === "model" && row.showProvider ? [`${row.id}:${row.group}`] : [],
+    )
+    expect(inline).toEqual(["opencode/beta:OpenCode", "opencode-go/alpha:OpenCode Go"])
+    const hits = pickerRows(models, [], [], "", "delta")
+    expect(hits).toHaveLength(1)
+    expect(hits[0]).toMatchObject({ id: "local/delta", showProvider: true, group: "Acme" })
+    const grouped = pickerRows(models, [], [], "")
+    expect(grouped.some((row) => row.kind === "model" && row.showProvider)).toBe(false)
+  })
+
   test("search returns every hit and weights the display title", () => {
     // fuzzysort otherwise caps at its default limit of 10 hits
     const many: PickerModelRef[] = Array.from({ length: 15 }, (_, i) => ({

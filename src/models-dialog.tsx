@@ -305,7 +305,7 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
                     >
                       <span>{row.title}</span>
                       <span style={{ fg: props.tokens.muted }}>
-                        {searching() && row.group ? ` ${row.group}` : ""}
+                        {row.showProvider && row.group ? ` ${row.group}` : ""}
                       </span>
                       <span style={{ fg: props.tokens.muted }}>{row.fault ? ` · no: ${row.fault}` : ""}</span>
                     </text>

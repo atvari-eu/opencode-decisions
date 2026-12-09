@@ -4006,6 +4006,7 @@ export type PickerRow =
       readonly starred: boolean
       readonly current: boolean
       readonly fault?: string
+      readonly showProvider?: boolean
     }
 
 export function pickerTitleOf(model: PickerModelRef): string {
@@ -4050,7 +4051,7 @@ export function pickerRows(
   const source = searching ? pickerSearchHits(models, query) : models
   const favSet = new Set(favorites)
   const rows: PickerRow[] = []
-  const addModel = (model: PickerModelRef): void => {
+  const addModel = (model: PickerModelRef, showProvider = false): void => {
     rows.push({
       kind: "model",
       id: model.id,
@@ -4059,11 +4060,12 @@ export function pickerRows(
       starred: favSet.has(model.id),
       current: model.id === current,
       ...(typeof model.fault === "string" && model.fault !== "" ? { fault: model.fault } : {}),
+      ...(showProvider ? { showProvider: true } : {}),
     })
   }
   if (searching) {
     // Relevance order, like the native picker's flat search view.
-    for (const model of source) addModel(model)
+    for (const model of source) addModel(model, true)
     return rows
   }
   const byID = new Map(models.map((model) => [model.id, model]))
@@ -4072,11 +4074,14 @@ export function pickerRows(
     if (ids.length === 0) return
     if (rows.length > 0) rows.push({ kind: "blank" })
     rows.push({ kind: "header", label })
+    // The built-in picker shows the provider inline in Favorites and Recent,
+    // where grouping by provider no longer says it.
+    const showProvider = label === "Favorites" || label === "Recent"
     for (const id of ids) {
       const model = byID.get(id)
       if (!model) continue
       used.add(id)
-      addModel(model)
+      addModel(model, showProvider)
     }
   }
   addGroup("Favorites", favorites.filter((id) => byID.has(id)))
