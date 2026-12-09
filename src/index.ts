@@ -1066,7 +1066,7 @@ async function jevJudge(
   // Long-context calls need the TypeSafe danger-zone header, which the host
   // decision API has no per-request field for: use the direct transport when
   // this ref has a System One endpoint, and fail closed when it does not.
-  if (hostJudging() && !(longContext && target.endpoint)) {
+  if (hostJudging() && !longContext) {
     try {
       return await hostJudge(target, questions, state, signal)
     } catch (err) {
@@ -2581,7 +2581,7 @@ export default Plugin.define({
                 // A host-judged answer and a direct System One answer for the
                 // same model are different deployments: never share a cache
                 // entry between them.
-                transport: hostJudging() && !(longContext && target.endpoint) ? "host" : "direct",
+                transport: hostJudging() && !longContext ? "host" : "direct",
                 provider: target.providerID,
                 endpoint: target.endpoint,
                 model,
