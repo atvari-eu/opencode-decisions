@@ -213,15 +213,25 @@ export function decideCodemodeShape(): {
     output: {
       type: "object",
       properties: {
+        summary: { type: "string" },
+        cached: { type: "boolean" },
         answers: {
           type: "object",
           additionalProperties: {
             type: "object",
-            properties: { noul: { type: "number" } },
+            properties: {
+              type: { type: "string", enum: [...QUESTION_TYPES] },
+              noul: { type: "number" },
+              choice: { type: "string" },
+              probabilities: { type: "object", additionalProperties: { type: "number" } },
+              confidence: { type: "number" },
+              score: { type: "number" },
+              legend: { type: "object", additionalProperties: { type: "string" } },
+            },
           },
         },
       },
-      required: ["answers"],
+      required: ["summary", "answers", "cached"],
     },
   }
 }
