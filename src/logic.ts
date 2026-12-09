@@ -1335,6 +1335,36 @@ export function inputPriceHint(
   return effective === undefined ? price : `${price} on the Go plan`
 }
 
+/** Parses the provider-local model identities in the opencode.ai model catalog
+ * (`providers.<id>.models.<model>.canonical_model_id`) into a map keyed by
+ * `candidateKey`. OpenCode's `model.list()` does not carry a canonical id for
+ * models.dev providers, so this is the bridge that lets the provider-less
+ * leaderboard names match a model served by any provider. */
+export function parseCatalogIdentity(json: unknown): Map<string, string> {
+  const providers = (json as any)?.providers
+  const out = new Map<string, string>()
+  if (!providers || typeof providers !== "object") return out
+  for (const [providerID, provider] of Object.entries(providers as Record<string, any>)) {
+    const models = provider?.models
+    if (!models || typeof models !== "object") continue
+    for (const [modelID, info] of Object.entries(models as Record<string, any>)) {
+      const canonical = typeof info?.canonical_model_id === "string" ? info.canonical_model_id.trim() : ""
+      if (!canonical || !modelID || !providerID) continue
+      out.set(candidateKey({ providerID, modelID }), canonical)
+    }
+  }
+  return out
+}
+
+/** The provider ids the opencode.ai model catalog knows. A model from a
+ * provider outside this set is user configured: its own prices must win over
+ * the public measured statistics, which describe another endpoint's traffic. */
+export function catalogProviderIDs(json: unknown): Set<string> {
+  const providers = (json as any)?.providers
+  if (!providers || typeof providers !== "object") return new Set()
+  return new Set(Object.keys(providers as Record<string, unknown>))
+}
+
 /** Parses the public usage leaderboard behind opencode.ai/data
  * (`leaderboard.pastWeek` in /data/index.json) into ranked model ids. */
 export function parseLeaderboard(json: unknown): string[] {
@@ -1389,6 +1419,48 @@ export function parseModelBenchmarks(json: unknown): BenchmarkScore[] {
     out.push(version === undefined ? { name, score } : { name, version, score })
   }
   return out
+}
+
+/** The persisted benchmark catalog: scores by leaderboard alias, canonical
+ * identities by `provider/model`, and the provider ids the catalog covers. */
+export interface CatalogSnapshot {
+  scores: Map<string, BenchmarkScore[]>
+  identity: Map<string, string>
+  providers: Set<string>
+}
+
+/** Reads a stored catalog snapshot. The score map is nested under `scores`,
+ * next to the `at` timestamp; older snapshots lack `identity`/`providers`, so
+ * they are treated as stale and refetched instead of silently losing the
+ * cross-provider identities (which would price every provider as catalogued). */
+export function catalogSnapshot(value: unknown): CatalogSnapshot | undefined {
+  if (!value || typeof value !== "object") return undefined
+  const wrapper = value as Record<string, unknown>
+  const stored = wrapper.scores && typeof wrapper.scores === "object" ? wrapper.scores : {}
+  const scores: Record<string, BenchmarkScore[]> = {}
+  for (const [id, rows] of Object.entries(stored)) {
+    const parsed = parseModelBenchmarks(rows)
+    if (parsed.length > 0) scores[id] = parsed
+  }
+  if (Object.keys(scores).length === 0) return undefined
+  if (
+    !wrapper.identity ||
+    typeof wrapper.identity !== "object" ||
+    !Array.isArray(wrapper.providers)
+  ) {
+    return undefined
+  }
+  const identity = new Map<string, string>()
+  for (const [key, canonical] of Object.entries(wrapper.identity)) {
+    if (typeof canonical === "string" && canonical !== "") identity.set(key, canonical)
+  }
+  const providers = new Set<string>()
+  for (const id of wrapper.providers) {
+    if (typeof id === "string") providers.add(id)
+  }
+  const indexed = new Map<string, BenchmarkScore[]>()
+  for (const [id, rows] of Object.entries(scores)) indexed.set(poolAlias(id), rows)
+  return { scores: indexed, identity, providers }
 }
 
 /** Parses opencode.ai/data's actual average token prices ("Token cost"):
@@ -1474,23 +1546,31 @@ export function rankDefaultPool(
     (a, b) => compareModelIDs(a, b) || (a.providerID < b.providerID ? -1 : a.providerID > b.providerID ? 1 : 0),
   )
   const exact = new Map<string, PoolModel>()
-  const byAlias = new Map<string, PoolModel>()
+  const byAlias = new Map<string, PoolModel[]>()
   for (const model of ordered) {
     const key = poolAlias(model.modelID)
     if (!exact.has(key)) exact.set(key, model)
-    for (const alias of poolAliases(model)) if (!byAlias.has(alias)) byAlias.set(alias, model)
+    for (const alias of poolAliases(model)) {
+      const matches = byAlias.get(alias) ?? []
+      if (!matches.some((item) => candidateKey(item) === candidateKey(model))) matches.push(model)
+      byAlias.set(alias, matches)
+    }
   }
   const window: PoolModel[] = []
   const seen = new Set<string>()
+  const limit = Math.max(1, topK)
   for (const id of leaderboard) {
     const key = poolAlias(id)
-    const model = exact.get(key) ?? byAlias.get(key)
-    if (!model) continue
-    const modelKey = candidateKey(model)
-    if (seen.has(modelKey)) continue
-    seen.add(modelKey)
-    window.push(model)
-    if (window.length >= Math.max(1, topK)) break
+    const exactMatch = exact.get(key)
+    const matches = [...(exactMatch ? [exactMatch] : []), ...(byAlias.get(key) ?? [])]
+    for (const model of matches) {
+      const modelKey = candidateKey(model)
+      if (seen.has(modelKey)) continue
+      seen.add(modelKey)
+      window.push(model)
+      if (window.length >= limit) break
+    }
+    if (window.length >= limit) break
   }
   return window.length > 0 ? window : cheapestModels(models, topK)
 }
@@ -1506,9 +1586,13 @@ export function rankDefaultPool(
 // can never invent an identity.
 
 /** A catalog or leaderboard id reduced to its model name: lowercased, with a
- * free-tier suffix and a dated build suffix (`-1017`, `-1017-op`) removed. */
+ * provider segment (`openrouter/deepseek-…`), a free-tier suffix and a dated
+ * build suffix (`-1017`, `-1017-op`) removed. Only structural differences are
+ * bridged; a different spelling still stays unmatched. */
 export function poolAlias(id: string): string {
   let key = id.trim().toLowerCase()
+  const slash = key.lastIndexOf("/")
+  if (slash >= 0) key = key.slice(slash + 1)
   for (const suffix of [/-free$/, /-\d{4}(?:-op)?$/]) key = key.replace(suffix, "")
   return key
 }
@@ -1612,13 +1696,22 @@ export function trainingConsentClass(model: PoolModel): "free" | "paid" | undefi
   return undefined
 }
 
+/** Console providers are the only ones whose free/contributor models the
+ * workspace training switches can refuse. Models served by a models.dev or
+ * user-configured provider do not consult those switches. */
+export function isConsoleProviderID(providerID: string): boolean {
+  return providerID === "opencode" || providerID === "opencode-go" || providerID.startsWith("console-")
+}
+
 /** True when the Console refuses the model under the given workspace privacy
  * settings, so a routed turn would fail with a data-policy error. An unknown
  * policy (`consent` undefined, e.g. the settings read failed or the workspace
- * runs on a non-Console deployment) fails closed: every gated model is
- * treated as refused rather than risking a failed turn. Configure such a
- * model explicitly as a candidate to route to it with consent enabled. */
+ * runs on a non-Console deployment) fails closed: every gated Console model is
+ * treated as refused rather than risking a failed turn. Other providers are
+ * never gated by a Console setting. Configure such a model explicitly as a
+ * candidate to route to it with consent enabled. */
 export function needsTrainingOptIn(model: PoolModel, consent?: TrainingConsent): boolean {
+  if (!isConsoleProviderID(model.providerID)) return false
   const gated = trainingConsentClass(model)
   if (!gated) return false
   if (!consent) return true
@@ -2897,6 +2990,26 @@ export function enabledProvidersOf(registry: unknown): Set<string> | undefined {
   for (const entry of list) {
     if (typeof entry?.id !== "string" || entry.id === "") continue
     if (entry.activation !== "disabled") out.add(entry.id)
+  }
+  return out
+}
+
+/** The `canonical` hint of user-configured providers from the host registry.
+ * A provider declaring `canonical: "deepseek"` inherits that catalog's model
+ * identities, so its models can be matched to the same public statistics even
+ * though the host does not surface canonical ids on the models themselves. */
+export function providerCanonicalMap(registry: unknown): Map<string, string> {
+  const entries = (registry as any)?.data ?? registry
+  const list: any[] = Array.isArray(entries)
+    ? entries
+    : entries && typeof entries === "object"
+      ? Object.entries(entries).map(([id, value]) => ({ id, ...(value as any) }))
+      : []
+  const out = new Map<string, string>()
+  for (const entry of list) {
+    if (typeof entry?.id !== "string" || entry.id === "") continue
+    if (typeof entry?.canonical !== "string" || entry.canonical === "") continue
+    out.set(entry.id, entry.canonical)
   }
   return out
 }
@@ -4433,16 +4546,14 @@ export function decisionProvidersFromRegistry(registry: unknown): DecisionProvid
   return out
 }
 
-/** Parses the `poolProvider` plugin option: "opencode" (the pay-as-you-go
- * Console catalog) or "opencode-go" (the OpenCode Go plan, whose catalog is
- * the plan's model list) restricts the pool to that provider's entries;
- * anything else returns undefined - the plugin keeps both Console providers
- * and logs a hint, never guesses. */
-export function parsePoolProviderOption(raw: unknown): "opencode" | "opencode-go" | undefined {
+/** Parses the `poolProvider` plugin option: any non-empty host provider id
+ * restricts the pool to that provider's entries. An absent or blank value
+ * returns undefined - the plugin keeps every enabled provider and logs a
+ * hint, never guesses. */
+export function parsePoolProviderOption(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined
   const value = raw.trim()
-  if (value === "opencode" || value === "opencode-go") return value
-  return undefined
+  return value === "" ? undefined : value
 }
 
 /** System One route of a deployment base: the "/systemone" suffix, appended

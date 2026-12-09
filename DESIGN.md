@@ -159,16 +159,24 @@ pin storage). Rationale worth remembering when extending it:
   unknown statuses fail open.
 - **Default pools** (2026-11-03): an entry with no `candidates` and no
   enabled source no longer stays off. It routes from the **live session
-  registry** (`ctx.model.list()`), never a static catalog: `opencode`/
-  `opencode-go` chat models that the host currently lists, filtered by
-  `enabled`/status/`time.deprecated`, tool support, and a context window.
-  Duplicate model ids collapse to the provider with the lower listed price
-  (the same model is often cheaper on `opencode-go`; a fixed provider
-  preference silently picked the expensive entry), ranked by the public
+  registry** (`ctx.model.list()`), never a static catalog: every chat model
+  the host's provider allowlist serves, filtered by `enabled`/status/
+  `time.deprecated`, tool support, and a context window. Duplicate models
+  collapse by canonical identity (or by model id for Console plans before
+  identities are known) to the provider with the lower listed price (the
+  same model is often cheaper on `opencode-go`), ranked by the public
   leaderboard, truncated to the top 18. Leaderboard ids are matched
-  structurally: `-free` and dated build suffixes (`-1017`, `-1017-op`) fold
-  into the model they were built from, plus `canonical_id` when the
-  registry exposes it; a row neither side agrees on (Fireworks calls
+  structurally: `-free`, dated build (`-1017`, `-1017-op`) and provider
+  (`openrouter/…`) suffixes fold into the bare model name. The canonical
+  identity comes from the Console registry when present, otherwise from the
+  `providers.<id>.models.<model>.canonical_model_id` section of the same
+  models.opencode.ai catalog already fetched for benchmarks; OpenCode's
+  `model.list()` does not expose it for models.dev providers (host issue
+  #64845). A custom provider declaring `canonical` inherits that provider's
+  catalog identities; a provider outside the catalog keeps its own prices
+  instead of the public measured ones, while usage and strength still apply.
+  Console training switches gate only `opencode`, `opencode-go` and
+  `console-*` models; a row neither side agrees on (Fireworks calls
   DeepSeek V4.1 `v4p1-flash`) is skipped instead of guessed.
   The review split takes the most-used model plus the 2 strongest by
   benchmark score - review needs capable models, so it gets no cheap slot.

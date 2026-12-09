@@ -165,6 +165,12 @@ import {
   parseDecisionIndex,
   decisionProvidersFromRegistry,
   parsePoolProviderOption,
+  parseCatalogIdentity,
+  catalogProviderIDs,
+  catalogSnapshot,
+  type CatalogSnapshot,
+  providerCanonicalMap,
+  isConsoleProviderID,
   parseRouteSources,
   parseScreenAnnotation,
   parseScreenMode,
@@ -664,9 +670,19 @@ let OPTIONS_FALLBACKS: string[] = []
 /** The selected OpenCode Go plan (the `goPlan` plugin option, base plan by
  * default). Decides which plan's monthly allowances are read. */
 let OPTIONS_GO_PLAN: GoPlan = "go"
-/** The `poolProvider` option: restricts the pool to one Console provider's
- * catalog; undefined keeps both. */
-let OPTIONS_POOL_PROVIDER: "opencode" | "opencode-go" | undefined = undefined
+/** The `poolProvider` option: restricts the pool to one host provider's
+ * catalog; undefined keeps every enabled provider. */
+let OPTIONS_POOL_PROVIDER: string | undefined = undefined
+/** Provider-local model identities from the benchmark catalog, keyed by
+ * `providerID/modelID`. Feeds `canonicalID` for providers whose host entries
+ * do not carry it (all models.dev providers). */
+let CATALOG_IDENTITY = new Map<string, string>()
+/** Provider ids the benchmark catalog knows. A provider outside this set is
+ * user configured: its own prices win over the public measured ones. */
+let CATALOG_PROVIDERS = new Set<string>()
+/** `canonical` hints from the host provider registry, for custom providers
+ * that inherit a built-in provider's catalog defaults. */
+let PROVIDER_CANONICAL = new Map<string, string>()
 let RESOLVED_ENDPOINT: string | undefined = CONSOLE_ENDPOINT
 let RESOLVED_CHAIN: CredentialChain = credentialChain()
 
@@ -1095,8 +1111,10 @@ function deployHost(endpoint: string): string {
  * decides nothing; the last decidable set survives a failed read. */
 async function refreshHostProviderGate(ctx: any): Promise<void> {
   try {
-    const enabled = enabledProvidersOf(await (ctx as any).provider?.list?.())
+    const registry = await (ctx as any).provider?.list?.()
+    const enabled = enabledProvidersOf(registry)
     if (enabled) HOST_PROVIDER_GATE.enabled = enabled
+    PROVIDER_CANONICAL = providerCanonicalMap(registry)
   } catch {}
 }
 
@@ -1340,14 +1358,10 @@ let BENCHMARK_SCORES = new Map<string, BenchmarkScore[]>()
 let BENCHMARK_AT = 0
 let BENCHMARK_INFLIGHT: Promise<void> | undefined = undefined
 
-function benchmarkSnapshot(value: unknown): Map<string, BenchmarkScore[]> | undefined {
-  if (!value || typeof value !== "object") return undefined
-  const scores: Record<string, BenchmarkScore[]> = {}
-  for (const [id, rows] of Object.entries(value as Record<string, unknown>)) {
-    const parsed = parseModelBenchmarks(rows)
-    if (parsed.length > 0) scores[id] = parsed
-  }
-  return Object.keys(scores).length > 0 ? aliasIndex(scores) : undefined
+function applyCatalogSnapshot(snapshot: CatalogSnapshot): void {
+  BENCHMARK_SCORES = snapshot.scores
+  CATALOG_IDENTITY = snapshot.identity
+  CATALOG_PROVIDERS = snapshot.providers
 }
 
 async function loadBenchmarks(ctx: any): Promise<void> {
@@ -1361,11 +1375,11 @@ async function loadBenchmarks(ctx: any): Promise<void> {
     const at = typeof snapshot?.at === "string" ? Date.parse(snapshot.at) : NaN
     const fresh = Number.isFinite(at) && Date.now() - at < BENCHMARK_TTL
     if (fresh) {
-      const scores = benchmarkSnapshot(snapshot?.scores)
-      if (scores) {
-        BENCHMARK_SCORES = scores
+      const parsed = catalogSnapshot(snapshot)
+      if (parsed) {
+        applyCatalogSnapshot(parsed)
         BENCHMARK_AT = at
-        console.log(`[jev] route: benchmarks from the storage snapshot (${scores.size} models)`)
+        console.log(`[jev] route: benchmarks from the storage snapshot (${parsed.scores.size} models)`)
         return
       }
     }
@@ -1395,22 +1409,32 @@ async function loadBenchmarks(ctx: any): Promise<void> {
         answered += 1
       }
       if (answered === 0) throw new Error("no model in the catalog reports benchmarks")
-      BENCHMARK_SCORES = new Map(Object.entries(scores))
+      // The same catalog's `providers` section maps a provider-local model id
+      // to its canonical id, the identity the provider-less leaderboard uses.
+      const identity = parseCatalogIdentity(catalog)
+      const providers = catalogProviderIDs(catalog)
+      applyCatalogSnapshot({
+        scores: new Map(Object.entries(scores)),
+        identity,
+        providers,
+      })
       BENCHMARK_AT = Date.now()
       try {
         await (ctx as any).storage?.set?.(BENCHMARK_SNAPSHOT_KEY, {
           at: new Date().toISOString(),
           scores,
+          identity: Object.fromEntries(identity),
+          providers: [...providers],
         })
       } catch {}
       console.log(
-        `[jev] route: benchmarks live (${answered} of ${entries.length} catalog models scored)`,
+        `[jev] route: benchmarks live (${answered} of ${entries.length} catalog models scored, ${identity.size} identities)`,
       )
     } catch (err) {
       const live = String((err as Error)?.message ?? err)
-      const stale = benchmarkSnapshot(snapshot?.scores)
+      const stale = catalogSnapshot(snapshot)
       if (stale) {
-        BENCHMARK_SCORES = stale
+        applyCatalogSnapshot(stale)
         BENCHMARK_AT = Date.now()
         const when = Number.isFinite(at) ? new Date(at).toISOString() : "unknown time"
         console.log(
@@ -1477,22 +1501,38 @@ async function loadConsoleConsent(): Promise<void> {
 }
 
 // The default pool is derived from the session catalog, never baked: a stale
-// model id would silently degrade into "routing off". Both entries register
-// by default; a user without a Console chat provider simply gets no default
-// pool (routing stays off) instead of being routed onto another provider.
-function consoleCatalogModels(models: Iterable<any>, enabled?: ReadonlySet<string> | null): PoolModel[] {
-  // The poolProvider option can tie the pool to one Console plan: an
-  // `opencode-go` value is the OpenCode Go plan, whose catalog is the plan's
-  // model list, so pay-as-you-go-only entries are not available under it.
+// model id would silently degrade into "routing off". Every chat model the
+// host's provider allowlist serves is eligible. A session with no eligible
+// chat provider gets no default pool (routing stays off) rather than routing
+// onto a provider the workspace does not serve.
+/** Resolves the catalog identity a host model row belongs to: the host's own
+ * canonical id first, then the benchmark catalog's provider-local mapping,
+ * then a custom provider's `canonical` hint. Facts and pool ranking must use
+ * the same identity or the judge sees signals the pool never ranked on. */
+function resolveCatalogCanonical(providerID: string, modelID: string, info: unknown): string | undefined {
+  const own = (info as any)?.canonical_id
+  if (typeof own === "string" && own !== "") return own
+  const key = `${providerID}/${modelID}`
+  const found = CATALOG_IDENTITY.get(key)
+  if (found) return found
+  const base = PROVIDER_CANONICAL.get(providerID)
+  return base ? CATALOG_IDENTITY.get(`${base}/${modelID}`) : undefined
+}
+
+function routingPoolModels(models: Iterable<any>, enabled?: ReadonlySet<string> | null): PoolModel[] {
+  // The poolProvider option can tie the pool to one provider's catalog.
   const poolProvider = OPTIONS_POOL_PROVIDER
   const byID = new Map<string, PoolModel>()
+  // Console plans serve the same model id with different prices. Remember the
+  // key the first plan used so a sibling without a canonical id still collapses
+  // onto it instead of becoming a second, expensive candidate.
+  const consoleKeys = new Map<string, string>()
   for (const info of models) {
     const providerID = typeof info?.providerID === "string" ? info.providerID : ""
-    if (providerID !== "opencode" && providerID !== "opencode-go") continue
-    // Gate before dedupe: the leaderboard is provider-less, so a shared id is
-    // kept only once (usually the cheaper Go row). Filtering afterwards would
-    // drop the model entirely when that one row's provider is denied, even if
-    // the other Console plan still serves the same id.
+    if (!providerID || providerID === AUTO_PROVIDER) continue
+    // Gate before dedupe: one shared model is kept only once even when the
+    // cheaper row's provider is denied, so filtering afterwards could drop the
+    // model entirely.
     if (enabled && !enabled.has(providerID)) continue
     if (poolProvider && providerID !== poolProvider) continue
     const modelID =
@@ -1509,12 +1549,31 @@ function consoleCatalogModels(models: Iterable<any>, enabled?: ReadonlySet<strin
     const context = info?.limit?.context
     const contextTokens =
       typeof context === "number" && Number.isFinite(context) && context > 0 ? context : undefined
-    const alias = poolAlias(modelID)
-    const tokenCost = LEADERBOARD_TOKEN_COSTS.get(alias)
+
+    // OpenCode's model.list() carries a canonical id only for Console
+    // catalogs. The benchmark catalog maps provider-local ids to that same
+    // identity; a custom provider declaring `canonical` inherits its catalog.
+    const key = `${providerID}/${modelID}`
+    const canonicalID = resolveCatalogCanonical(providerID, modelID, info)
+    const alias = canonicalID ? poolAlias(canonicalID) : poolAlias(modelID)
+    const aliases = canonicalID ? [alias, poolAlias(modelID)] : [alias]
+
+    // The public measured prices describe Console traffic. A provider outside
+    // the stats catalog is user configured: its own price wins, even when the
+    // catalog is empty (first prompt or a failed fetch).
+    const statsPriced = isConsoleProviderID(providerID) || CATALOG_PROVIDERS.has(providerID)
+    const tokenCost = statsPriced ? LEADERBOARD_TOKEN_COSTS.get(alias) : undefined
+    const cache = statsPriced ? LEADERBOARD_CACHE.get(alias) : undefined
+    const rank =
+      LEADERBOARD_RANKS.get(alias) ??
+      aliases.map((item) => LEADERBOARD_RANKS.get(item)).find((value) => value !== undefined)
+    const benchmarks =
+      BENCHMARK_SCORES.get(alias) ??
+      aliases.map((item) => BENCHMARK_SCORES.get(item)).find((value) => value !== undefined)
     const next: PoolModel = {
       providerID,
       modelID,
-      canonicalID: typeof info?.canonical_id === "string" ? info.canonical_id : undefined,
+      canonicalID,
       inputCost: modelCost(info, "input"),
       outputCost: modelCost(info, "output"),
       cacheReadCost: modelCacheCost(info),
@@ -1522,17 +1581,27 @@ function consoleCatalogModels(models: Iterable<any>, enabled?: ReadonlySet<strin
       tokenInputCost: tokenCost?.input,
       tokenOutputCost: tokenCost?.output,
       tokenCachedInputCost: tokenCost?.cachedInput,
-      cacheRatio: LEADERBOARD_CACHE.get(alias),
-      usageRank: LEADERBOARD_RANKS.get(alias),
-      benchmarks: BENCHMARK_SCORES.get(alias),
+      cacheRatio: cache,
+      usageRank: rank,
+      benchmarks,
       ...goAllowanceFacts(providerID, modelID),
     }
-    // The leaderboard is provider-less: dedupe a model id offered by both
-    // Console providers by listed price, not by provider name. The same
-    // model is often cheaper on `opencode-go`, and the old "prefer opencode"
-    // rule silently picked the expensive entry for every shared id.
-    const prior = byID.get(modelID)
-    byID.set(modelID, prior ? cheaperPoolModel(prior, next) : next)
+    // Collapse one canonical model served by several providers (and the two
+    // Console plans before identities are known) by cheapest run cost. Without
+    // a canonical id, only Console plan ids are interchangeable; a user's
+    // `coder` on two providers stays two candidates.
+    let dedupeKey = canonicalID
+      ? `canonical:${poolAlias(canonicalID)}`
+      : isConsoleProviderID(providerID)
+        ? `model:${modelID}`
+        : `candidate:${key}`
+    if (isConsoleProviderID(providerID)) {
+      const siblingKey = consoleKeys.get(modelID)
+      if (siblingKey) dedupeKey = siblingKey
+      else consoleKeys.set(modelID, dedupeKey)
+    }
+    const prior = byID.get(dedupeKey)
+    byID.set(dedupeKey, prior ? cheaperPoolModel(prior, next) : next)
   }
   return [...byID.values()]
 }
@@ -1990,7 +2059,7 @@ export default Plugin.define({
     const poolProviderOption = parsePoolProviderOption(o.poolProvider)
     if (o.poolProvider !== undefined && !poolProviderOption) {
       console.log(
-        `[jev] poolProvider: ${JSON.stringify(o.poolProvider)} is not "opencode" or "opencode-go" - keeping both providers`,
+        `[jev] poolProvider: ${JSON.stringify(o.poolProvider)} is not a provider id - keeping every enabled provider`,
       )
     } else if (poolProviderOption) {
       OPTIONS_POOL_PROVIDER = poolProviderOption
@@ -3124,32 +3193,30 @@ export default Plugin.define({
       let sourceCache: Candidate[] = []
       let sourceFetched = false
       let sourceInflight: Promise<void> | null = null
-      // One notice when the pool is asked for in a session that lists no
-      // Console provider: the pool is Console-only, so an empty catalog is
-      // not a ranking failure.
-      let consolePoolNoticed = false
+      // One notice when the pool is asked for in a session that serves no
+      // eligible chat provider: an empty catalog is then not a ranking failure.
+      let poolNoticed = false
 
-      // The session catalog's Console models (both plans), deduped by id,
-      // restricted to providers the host still serves. The default pool ranks
-      // this and nothing else.
-      const consolePool = (): PoolModel[] => {
-        return consoleCatalogModels(listIndex.map?.values() ?? [], HOST_PROVIDER_GATE.enabled)
+      // The session catalog's chat models, deduped by canonical identity where
+      // known, restricted to providers the host still serves. The default pool
+      // ranks this and nothing else.
+      const routingPool = (): PoolModel[] => {
+        return routingPoolModels(listIndex.map?.values() ?? [], HOST_PROVIDER_GATE.enabled)
       }
 
-      // The pool an entry routes from: the Console catalog ranked by public
-      // usage, split by cost and benchmark strength (cheapest for the default
-      // kind, strongest for review). The built-in pair is cut together so
-      // review keeps the best models; an entry that inlines its own shape gets
-      // an independent cut. Empty when the session has no Console chat
-      // provider; the pool never ranks another provider's models.
+      // The pool an entry routes from: the session's chat catalog ranked by
+      // public usage, split by cost and benchmark strength (cheapest for the
+      // default kind, strongest for review). The built-in pair is cut together
+      // so review keeps the best models; an entry that inlines its own shape
+      // gets an independent cut. Empty when the session serves no chat model.
       const defaultCandidates = (entry: ParsedRouteEntry, agentFloor = 0): Candidate[] => {
         if (!entry.usePool) return []
-        const pool = consolePool()
+        const pool = routingPool()
         if (pool.length === 0) {
-          if (!consolePoolNoticed) {
-            consolePoolNoticed = true
+          if (!poolNoticed) {
+            poolNoticed = true
             console.log(
-              "[jev] route: the Console pool ranks only opencode/opencode-go models and the session's enabled providers serve none, so entries without candidates cannot route",
+              "[jev] route: no enabled chat models in the session for the pool to rank, so entries without candidates cannot route",
             )
           }
           return []
@@ -3264,14 +3331,11 @@ export default Plugin.define({
           let reason: string | undefined
           if (usable.length === 0) {
             if (declared.length === 0) {
-              const consoleServed =
-                !HOST_PROVIDER_GATE.enabled ||
-                ["opencode", "opencode-go"].some((id) => HOST_PROVIDER_GATE.enabled!.has(id))
               reason =
-                entry.usePool && consolePool().length === 0
-                  ? consoleServed
-                    ? "the Console pool lists no opencode/opencode-go chat models in this session"
-                    : "the host's provider policy does not serve opencode/opencode-go in this session"
+                entry.usePool && routingPool().length === 0
+                  ? HOST_PROVIDER_GATE.enabled
+                    ? "the host's provider policy serves no enabled chat models in this session"
+                    : "the session lists no enabled chat models for the pool to rank"
                   : "no candidates declared or sourced"
             } else if (combined.length === 0) {
               reason = entry.review
@@ -3308,7 +3372,7 @@ export default Plugin.define({
       // The route marks reuse the pool snapshot's resolved usable sets, so
       // they show the same routes the pools section does.
       poolRanking = (rows: JevStatusInfo["pools"]): JevStatusInfo["ranking"] => {
-        const pool = consolePool()
+        const pool = routingPool()
         const source = LEADERBOARD_SOURCE ?? "unknown"
         if (pool.length === 0) {
           return { source, cheap: [], popular: [], strong: [], routes: [], consentBlocked: [] }
@@ -3660,15 +3724,22 @@ export default Plugin.define({
                   const info = infoCache.get(key) ?? listIndex.map?.get(key)
                   const catalog = catalogModelFacts(providerID, modelID, info)
                   if (!catalog) return undefined
-                  const alias = poolAlias(modelID)
+                  const canonicalID = resolveCatalogCanonical(providerID, modelID, info)
+                  const aliases = canonicalID
+                    ? [poolAlias(canonicalID), poolAlias(modelID)]
+                    : [poolAlias(modelID)]
+                  const lookup = <T>(index: Map<string, T>): T | undefined =>
+                    aliases.map((item) => index.get(item)).find((value) => value !== undefined)
+                  const statsPriced =
+                    isConsoleProviderID(providerID) || CATALOG_PROVIDERS.has(providerID)
                   const poolSlot = poolSlotOf.get(candidateKey({ providerID, modelID }))
                   return {
                     ...catalog,
                     ...(poolSlot ? { poolSlot } : {}),
-                    cacheRatio: LEADERBOARD_CACHE.get(alias),
+                    cacheRatio: statsPriced ? lookup(LEADERBOARD_CACHE) : undefined,
                     ...goAllowanceFacts(providerID, modelID),
-                    usageRank: LEADERBOARD_RANKS.get(alias),
-                    benchmarks: BENCHMARK_SCORES.get(alias),
+                    usageRank: lookup(LEADERBOARD_RANKS),
+                    benchmarks: lookup(BENCHMARK_SCORES),
                   }
                 } catch {
                   return undefined

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import {
   catalogModelFacts,
+  catalogProviderIDs,
+  catalogSnapshot,
   cheapestModels,
   cheaperPoolModel,
   defaultPoolSplit,
@@ -24,13 +26,17 @@ import {
   parseGoMonthlyLimits,
   parseGoPlanOption,
   needsTrainingOptIn,
+  isConsoleProviderID,
   parseCacheRatio,
+  parseCatalogIdentity,
   parseLeaderboard,
   parseLeaderboardPages,
   parseModelBenchmarks,
   parsePoolSplit,
   parseTokenCost,
   parseTrainingConsent,
+  poolAlias,
+  providerCanonicalMap,
   percentileRanks,
   poolCut,
   parsePoolProviderOption,
@@ -254,6 +260,69 @@ describe("rankDefaultPool", () => {
     expect(
       rankDefaultPool([flash, other], ["deepseek-v4p1-flash", "glm-5.3-flash"]).map((m) => m.modelID),
     ).toEqual(["glm-5.3-flash"])
+  })
+
+  test("a provider segment in a model id folds into its bare name", () => {
+    const routed = { providerID: "openrouter", modelID: "deepseek/deepseek-v4.1-flash" }
+    expect(rankDefaultPool([routed], ["deepseek-v4.1-flash"])).toEqual([routed])
+  })
+})
+
+describe("cross-provider catalog identities", () => {
+  const catalog = {
+    providers: {
+      deepseek: {
+        models: {
+          "deepseek-flash": { id: "deepseek-flash", canonical_model_id: "deepseek/deepseek-v4.1-flash-1017" },
+          "deepseek-v4-pro": { id: "deepseek-v4-pro" },
+        },
+      },
+      openrouter: {
+        models: {
+          "deepseek/deepseek-v4.1-flash": {
+            id: "deepseek/deepseek-v4.1-flash",
+            canonical_model_id: "deepseek/deepseek-v4.1-flash",
+          },
+        },
+      },
+    },
+  }
+
+  test("canonical ids are keyed by provider and model", () => {
+    const identity = parseCatalogIdentity(catalog)
+    expect(identity.get("deepseek/deepseek-flash")).toBe("deepseek/deepseek-v4.1-flash-1017")
+    expect(identity.get("openrouter/deepseek/deepseek-v4.1-flash")).toBe("deepseek/deepseek-v4.1-flash")
+    expect(identity.has("deepseek/deepseek-v4-pro")).toBe(false)
+    expect([...catalogProviderIDs(catalog)].sort()).toEqual(["deepseek", "openrouter"])
+  })
+
+  test("a canonical id from the catalog matches the leaderboard through its dated build", () => {
+    const model = {
+      providerID: "deepseek",
+      modelID: "deepseek-flash",
+      canonicalID: parseCatalogIdentity(catalog).get("deepseek/deepseek-flash"),
+      inputCost: 0.1,
+      outputCost: 0.3,
+    }
+    expect(rankDefaultPool([model], ["deepseek-v4.1-flash"])).toEqual([model])
+  })
+
+  test("a custom provider's canonical hint resolves a catalog identity", () => {
+    const registry = [{ id: "acme", activation: "auto", canonical: "deepseek" }]
+    expect(providerCanonicalMap(registry).get("acme")).toBe("deepseek")
+    const identity = parseCatalogIdentity(catalog)
+    const base = providerCanonicalMap(registry).get("acme")
+    expect(identity.get(`${base}/deepseek-flash`)).toBe("deepseek/deepseek-v4.1-flash-1017")
+  })
+
+  test("Console training switches never gate another provider's models", () => {
+    expect(isConsoleProviderID("opencode")).toBe(true)
+    expect(isConsoleProviderID("opencode-go")).toBe(true)
+    expect(isConsoleProviderID("console-openai")).toBe(true)
+    expect(isConsoleProviderID("deepseek")).toBe(false)
+    const free = { ...poolModel("glm-5.3-flash-free", 0, 0), providerID: "deepseek" }
+    expect(needsTrainingOptIn(free)).toBe(false)
+    expect(needsTrainingOptIn(free, { paid: false, free: false })).toBe(false)
   })
 })
 
@@ -966,13 +1035,86 @@ describe("pool size and cost helpers", () => {
     expect(parseGoPlanOption(undefined)).toBeUndefined()
   })
 
-  test("poolProvider parses only the two Console providers", () => {
+  test("poolProvider parses any provider id", () => {
     expect(parsePoolProviderOption("opencode-go")).toBe("opencode-go")
     expect(parsePoolProviderOption(" opencode ")).toBe("opencode")
-    expect(parsePoolProviderOption("go")).toBeUndefined()
-    expect(parsePoolProviderOption("munito")).toBeUndefined()
+    expect(parsePoolProviderOption("munito")).toBe("munito")
+    expect(parsePoolProviderOption("  ")).toBeUndefined()
     expect(parsePoolProviderOption(40)).toBeUndefined()
     expect(parsePoolProviderOption(undefined)).toBeUndefined()
+  })
+
+  test("the stats catalog maps provider-local ids to canonical ids", () => {
+    const identity = parseCatalogIdentity({
+      providers: {
+        deepseek: {
+          models: {
+            "deepseek-flash": { canonical_model_id: "deepseek/deepseek-v4.1-flash-1017" },
+            unlinked: { canonical_model_id: 5 },
+          },
+        },
+      },
+    })
+    expect(identity.get("deepseek/deepseek-flash")).toBe("deepseek/deepseek-v4.1-flash-1017")
+    expect(identity.has("deepseek/unlinked")).toBe(false)
+    expect(catalogProviderIDs({ providers: { deepseek: {}, openrouter: {} } })).toEqual(
+      new Set(["deepseek", "openrouter"]),
+    )
+  })
+
+  test("the provider registry carries custom providers' canonical hints", () => {
+    expect(
+      providerCanonicalMap({
+        data: [
+          { id: "acme", canonical: "deepseek" },
+          { id: "opencode" },
+          { id: "bad", canonical: 7 },
+        ],
+      }).get("acme"),
+    ).toBe("deepseek")
+    expect(providerCanonicalMap({ acme: { canonical: "deepseek" } }).get("acme")).toBe("deepseek")
+  })
+
+  test("poolAlias folds a provider segment but not a different spelling", () => {
+    expect(poolAlias("OpenRouter/DeepSeek-V4.1-Flash-1017")).toBe("deepseek-v4.1-flash")
+    expect(poolAlias("deepseek-v4p1-flash")).toBe("deepseek-v4p1-flash")
+  })
+
+  test("the snapshot parser reads nested scores, identities and providers", () => {
+    const stored = {
+      at: new Date().toISOString(),
+      scores: {
+        "deepseek-v4.1-flash": [{ name: "swe-bench", score: 80 }],
+        "glm-5.3-flash": [{ name: "swe-bench", version: 2, score: 50 }],
+      },
+      identity: { "deepseek/deepseek-flash": "deepseek/deepseek-v4.1-flash-1017" },
+      providers: ["deepseek", "openrouter"],
+    }
+    const snapshot = catalogSnapshot(stored)
+    expect(snapshot).toBeDefined()
+    expect(snapshot?.scores.get("deepseek-v4.1-flash")).toEqual([{ name: "swe-bench", score: 80 }])
+    expect(snapshot?.identity.get("deepseek/deepseek-flash")).toBe("deepseek/deepseek-v4.1-flash-1017")
+    expect([...(snapshot?.providers ?? [])].sort()).toEqual(["deepseek", "openrouter"])
+    // A snapshot written before cross-provider pooling lacks the catalog fields;
+    // it must be treated as stale rather than silently disabling identities.
+    expect(catalogSnapshot({ at: stored.at, scores: stored.scores })).toBeUndefined()
+  })
+
+  test("ranking keeps every provider serving the same leaderboard model", () => {
+    const alpha = { ...poolModel("coder", 0.2, 0.6), providerID: "alpha" }
+    const beta = { ...poolModel("coder", 0.1, 0.3), providerID: "beta" }
+    expect(rankDefaultPool([alpha, beta], ["coder"], 18)).toEqual([alpha, beta])
+  })
+
+  test("only Console providers are gated by the workspace training switches", () => {
+    const free = { ...poolModel("glm-5.3-flash-free", 0, 0), providerID: "openrouter" }
+    const consoleFree = poolModel("glm-5.3-flash-free", 0, 0)
+    expect(isConsoleProviderID("opencode")).toBe(true)
+    expect(isConsoleProviderID("opencode-go")).toBe(true)
+    expect(isConsoleProviderID("console-openai")).toBe(true)
+    expect(isConsoleProviderID("openrouter")).toBe(false)
+    expect(needsTrainingOptIn(free)).toBe(false)
+    expect(needsTrainingOptIn(consoleFree)).toBe(true)
   })
 
   test("the plan prices match the docs pricing table", () => {
