@@ -653,12 +653,18 @@ interface JudgeTarget {
 function targetFor(ref: string): JudgeTarget {
   const slash = ref.indexOf("/")
   const prefix = slash > 0 ? ref.slice(0, slash) : ""
+  const id = slash > 0 ? ref.slice(slash + 1) : ref
   const provider = prefix ? DECISION_TARGETS.get(prefix) : undefined
-  if (provider) {
-    const id = ref.slice(slash + 1)
-    return { id, endpoint: provider.endpoint, chain: provider.chain, providerID: prefix }
+  if (provider?.endpoint) return { id, endpoint: provider.endpoint, chain: provider.chain, providerID: prefix }
+  // The deployment's own Console profile keeps the baked route as the last
+  // resort when its catalog slice is missing. The ref carries a bare model id.
+  if (!prefix || prefix === "opencode") {
+    return { id, endpoint: RESOLVED_ENDPOINT, chain: RESOLVED_CHAIN, providerID: "opencode" }
   }
-  return { id: ref, endpoint: RESOLVED_ENDPOINT, chain: RESOLVED_CHAIN, providerID: prefix || "opencode" }
+  // An unknown prefix has no System One endpoint of ours: the host API can
+  // still resolve it by provider id, otherwise the call fails closed naming
+  // that provider instead of silently judging on the Console deployment.
+  return { id, endpoint: undefined, chain: credentialChain(prefix), providerID: prefix }
 }
 
 // Options-set model wins over the env; both precede the baked default.
@@ -770,7 +776,12 @@ function resolveModel(): string {
 function fingerprintOfModel(model: string): string {
   const target = targetFor(model)
   if (!target.endpoint) {
-    return deploymentFingerprint(`host:${target.providerID ?? "opencode"}|${model}`, model)
+    // An unresolved prefix and a known host-only provider must not share a
+    // fingerprint: a stale no-endpoint fault from before registration would
+    // otherwise block the ref once the provider appears.
+    const prefix = model.includes("/") ? model.slice(0, model.indexOf("/")) : ""
+    const known = prefix !== "" && DECISION_TARGETS.has(prefix)
+    return deploymentFingerprint(`${known ? "host" : "unresolved"}:${target.providerID ?? "opencode"}|${model}`, model)
   }
   return deploymentFingerprint(target.endpoint, model)
 }
@@ -1725,7 +1736,10 @@ async function checkDeployState(
     return {
       ok: false,
       fingerprint,
-      fault: { ...deployFaultText("no-endpoint", { host: "opencode", model }), fingerprint },
+      fault: {
+        ...deployFaultText("no-endpoint", { host: target.providerID ?? "opencode", model }),
+        fingerprint,
+      },
     }
   }
   const endpoint = target.endpoint

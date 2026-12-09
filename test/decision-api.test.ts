@@ -242,6 +242,24 @@ describe("host decision transport (fake host)", () => {
     }
   })
 
+  test("an unknown prefixed ref goes to the host API by provider id, never to Console", async () => {
+    const calls: any[] = []
+    const host = await boot("acme/m", async (input) => {
+      calls.push(input)
+      return { answers: [{ type: "predicate", name: "probe", probability: 0.6 }] }
+    })
+    try {
+      const result = await host.decide.execute(
+        { summary: "probe", state: "hello", questions: [{ id: "probe", type: "noul", instructions: "ok?" }] },
+        { sessionID: "ses_unknown_prefix", signal: AbortSignal.timeout(10_000) },
+      )
+      expect(JSON.parse(result.content).answers.probe.noul).toBe(0.6)
+      expect(calls.at(-1)?.model).toEqual({ providerID: "acme", id: "m" })
+    } finally {
+      host.restoreFetch()
+    }
+  })
+
   test("a host refusal surfaces as a failure, never as a judgment", async () => {
     const host = await boot("vercel/s1-fast", async () => ({
       answers: [{ type: "error", name: "probe", reason: "refusal", message: "declined" }],
