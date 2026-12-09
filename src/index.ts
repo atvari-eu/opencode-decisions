@@ -567,8 +567,10 @@ async function discoverDecisionProviders(ctx: any, quiet = false): Promise<void>
   // is the deployment of record. The Console profiles keep their product
   // routes, since their configured baseURL is the chat endpoint.
   let registry: unknown
+  let registryOk = false
   try {
     registry = await (ctx as any)?.provider?.list?.()
+    registryOk = true
   } catch {
     registry = undefined
   }
@@ -585,7 +587,14 @@ async function discoverDecisionProviders(ctx: any, quiet = false): Promise<void>
       ...(target.names ? { names: target.names } : {}),
     })
   }
-  await discoverHostDecisionModels(ctx, found)
+  const hostOk = await discoverHostDecisionModels(ctx, found)
+  // A transient registry/model-list failure (or a host-API demotion) must not
+  // erase targets discovered earlier: a pin that was valid a moment ago still
+  // is. Only entries whose source answered this pass may disappear.
+  for (const [id, target] of DECISION_TARGETS) {
+    if (found.has(id)) continue
+    if (!hostOk || (!registryOk && id !== "opencode" && id !== "opencode-go")) found.set(id, target)
+  }
   DECISION_TARGETS = found
   if (!quiet) {
     console.log(
@@ -599,8 +608,8 @@ async function discoverDecisionProviders(ctx: any, quiet = false): Promise<void>
  * slice (System One, OpenAI Decisions, Cloudflare, Google protocols), so every
  * model OpenCode can judge shows up in /jev-models. A failed read only keeps
  * the other sources; no network or credentials are involved here. */
-async function discoverHostDecisionModels(ctx: any, found: Map<string, DecisionTarget>): Promise<void> {
-  if (!HOST_DECISIONS) return
+async function discoverHostDecisionModels(ctx: any, found: Map<string, DecisionTarget>): Promise<boolean> {
+  if (!HOST_DECISIONS) return false
   try {
     const listed = await (ctx as any)?.model?.list?.({ types: ["decision"] })
     const rows = Array.isArray(listed?.data) ? listed.data : Array.isArray(listed) ? listed : []
@@ -623,9 +632,11 @@ async function discoverHostDecisionModels(ctx: any, found: Map<string, DecisionT
         })
       }
     }
+    return true
   } catch {
     // A host without this typed list (or a failed read) keeps the other
-    // discovery sources; judged calls still fail closed for unknown refs.
+    // discovery sources and any targets discovered earlier.
+    return false
   }
 }
 
@@ -2107,6 +2118,9 @@ export default Plugin.define({
   id: "atvari.jev",
   async setup(ctx: any) {
     const o: any = (ctx as any).options ?? {}
+    // A fresh setup is a fresh host: never inherit targets discovered by a
+    // previous setup in the same process (only same-host refreshes retain).
+    DECISION_TARGETS = new Map()
     // A fresh host starts undecidable; a previous setup's allowlist must not
     // deny its providers before the first registry read.
     HOST_PROVIDER_GATE.enabled = null
