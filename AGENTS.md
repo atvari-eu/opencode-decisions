@@ -175,8 +175,9 @@ them here.
   host's decision-model registry via `model.list({ types: ["decision"] })`.
   The handler awaits plugin readiness, so never call it from `setup`; the init
   ping stays on the direct route and verification of host-only refs moves to
-  the first judged call. Map noul→predicate, choice criteria→choices and
-  score criteria→levels; refusals and non-matching answers fail closed.
+  the first judged call. Map noul→predicate (optional true/false criteria),
+  choice criteria→choices and score criteria→levels; refusals and non-matching
+  answers fail closed.
   A shape/validation error from the host (or a changed answer format)
   permanently demotes the host path for that process and falls through to the
   plugin's System One transport; real provider/auth/model errors must NOT
@@ -194,7 +195,8 @@ them here.
   the registry-passed `settings.apiKey` (`{env:VAR}` templates resolved)
   outranks the CLI store (integration "opencode" for Console, the
   provider's own integration e.g. from `opencode auth login` for configured
-  ids), then the legacy auth.json entry. No env keys are read. The init ping
+  ids), then the legacy auth.json entry. No env keys are read; host
+  credential.updated/credential.switched events clear the cached store entry. The init ping
   (one noul question) verifies the model; faults fail every judged call
   closed via the cachedJudge gate and surface `[jev-config-error]`
   (once per config change) / `[jev-error]` (per failed call; the same

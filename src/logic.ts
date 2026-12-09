@@ -176,10 +176,24 @@ export interface QuestionLike {
 export function toHostDecisionQuestions(questions: readonly QuestionLike[]): any[] {
   return questions.map((q) => {
     if (q.type === "noul") {
-      if (q.criteria !== undefined) {
-        throw new Error(`jev: host decision API cannot carry criteria on noul question "${q.id}"`)
+      const criteria = q.criteria
+      if (criteria === undefined) return { type: "predicate", name: q.id, instructions: q.instructions }
+      // OpenCode 2.2.6+ accepts optional true/false criteria on predicates.
+      if (Array.isArray(criteria) || Object.keys(criteria).some((key) => key !== "true" && key !== "false")) {
+        throw new Error(`jev: predicate question "${q.id}" only accepts true/false criteria on the host decision API`)
       }
-      return { type: "predicate", name: q.id, instructions: q.instructions }
+      const mapped: Record<string, string> = {}
+      for (const key of ["true", "false"] as const) {
+        const value = (criteria as Record<string, unknown>)[key]
+        if (typeof value === "string") mapped[key] = value
+        else if (value !== undefined) throw new Error(`jev: ${key} criterion on "${q.id}" must be a string`)
+      }
+      return {
+        type: "predicate",
+        name: q.id,
+        instructions: q.instructions,
+        ...(Object.keys(mapped).length > 0 ? { criteria: mapped } : {}),
+      }
     }
     if (q.type === "choice") {
       const criteria = q.criteria

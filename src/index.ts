@@ -419,6 +419,14 @@ function invalidateCliStoreCredential(integration: string): void {
   CLI_CREDENTIALS_DEAD[integration] = false
 }
 
+/** The host's `credential.updated` / `credential.switched` events mean a login
+ * changed under us. Without this, a cached (or cached-dead) store entry would
+ * keep serving the old credential until a 401 forced a re-read. */
+function clearCliStoreCredentials(): void {
+  for (const integration of Object.keys(CLI_CREDENTIALS)) delete CLI_CREDENTIALS[integration]
+  for (const integration of Object.keys(CLI_CREDENTIALS_DEAD)) delete CLI_CREDENTIALS_DEAD[integration]
+}
+
 async function resolveKey(): Promise<Credential | undefined> {
   return resolveKeyWith(RESOLVED_CHAIN)
 }
@@ -1955,6 +1963,7 @@ export default Plugin.define({
     const hostDecisions = (ctx as any)?.experimental?.generate?.decisions
     HOST_DECISIONS = typeof hostDecisions === "function" ? (input: any) => hostDecisions(input) : undefined
     HOST_DECISIONS_READY = false
+    let credentialEventCleanup: (() => void) | undefined = undefined
     const modelOption = typeof o.model === "string" && o.model.trim() !== "" ? o.model.trim() : undefined
     if (modelOption) {
       OPTIONS_MODEL = modelOption
@@ -2093,6 +2102,30 @@ export default Plugin.define({
         }`,
       )
     }
+    // A /connect or login change must not wait for a 401 to invalidate our
+    // cached CLI-store credential. The event stream is best effort: older
+    // hosts without `event.subscribe` keep the 401-driven re-read.
+    const credentialEvents = (ctx as any).event
+    if (typeof credentialEvents?.subscribe === "function") {
+      const controller = new AbortController()
+      credentialEventCleanup = () => controller.abort()
+      void (async () => {
+        try {
+          for await (const ev of credentialEvents.subscribe({
+            types: ["credential.updated", "credential.switched"],
+            signal: controller.signal,
+          })) {
+            if (controller.signal.aborted) return
+            clearCliStoreCredentials()
+          }
+        } catch (err) {
+          if (!controller.signal.aborted) {
+            console.log("[jev] credential events unavailable - CLI store cache re-reads on auth failures only")
+          }
+        }
+      })()
+    }
+
     // The host's decision handler waits for plugin readiness: only start
     // delegating to it once setup has finished its own init work.
     HOST_DECISIONS_READY = HOST_DECISIONS !== undefined
@@ -6186,6 +6219,11 @@ export default Plugin.define({
       if (escalationEventCleanup) {
         try {
           escalationEventCleanup()
+        } catch {}
+      }
+      if (credentialEventCleanup) {
+        try {
+          credentialEventCleanup()
         } catch {}
       }
     }

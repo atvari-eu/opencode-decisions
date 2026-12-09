@@ -294,12 +294,15 @@ describe("idle resting reset", () => {
 
     await host.firePrompt("first prompt")
     expect(host.model().id).toBe("cheap")
-    expect(host.subscribeCount()).toBe(1)
+    // Other features (credential events) subscribe too; only the delta from
+    // ending the streams matters here.
+    const baseline = host.subscribeCount()
+    expect(baseline).toBeGreaterThan(0)
 
     // A restart or transient error used to end the stream for good, taking the
     // reset down with it for the rest of the process lifetime.
     host.endStreams()
-    expect(await waitFor(() => host.subscribeCount() >= 2, 12_000)).toBe(true)
+    expect(await waitFor(() => host.subscribeCount() >= baseline + 1, 12_000)).toBe(true)
 
     host.push(IDLE)
     expect(await waitFor(() => host.model().id === "auto", 5_000)).toBe(true)

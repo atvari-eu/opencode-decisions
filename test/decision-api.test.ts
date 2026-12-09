@@ -43,10 +43,28 @@ describe("host decision question/answer translation", () => {
     ])
   })
 
+  test("predicate criteria pass through as true/false descriptions", () => {
+    expect(
+      toHostDecisionQuestions([
+        { id: "q", type: "noul", instructions: "urgent?", criteria: { true: "yes, act now", false: "no rush" } },
+      ]),
+    ).toEqual([
+      {
+        type: "predicate",
+        name: "q",
+        instructions: "urgent?",
+        criteria: { true: "yes, act now", false: "no rush" },
+      },
+    ])
+  })
+
   test("question shapes the host schema cannot carry fail closed", () => {
-    expect(() => toHostDecisionQuestions([{ id: "q", type: "noul", instructions: "x", criteria: { a: "b" } }])).toThrow(
-      /cannot carry criteria/,
-    )
+    expect(() =>
+      toHostDecisionQuestions([{ id: "q", type: "noul", instructions: "x", criteria: { maybe: "x" } }]),
+    ).toThrow(/only accepts true\/false criteria/)
+    expect(() =>
+      toHostDecisionQuestions([{ id: "q", type: "noul", instructions: "x", criteria: { true: 1 as any } }]),
+    ).toThrow(/must be a string/)
     expect(() => toHostDecisionQuestions([{ id: "q", type: "choice", instructions: "x" }])).toThrow(/criteria map/)
     expect(() =>
       toHostDecisionQuestions([{ id: "q", type: "score", instructions: "x", criteria: [] }]),

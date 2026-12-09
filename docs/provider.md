@@ -57,7 +57,7 @@ Anything else is a fault: an unregistered provider id, unreachable endpoint, or 
 Resolved per deployment from the provider id (the key is never logged or persisted):
 
 1. **The provider registry** - the provider record's `settings.apiKey`, with `{env:VAR}` templates resolved against the OpenCode server's environment. This is the operator's own configuration for exactly that provider, so it outranks the shared stores.
-2. **The OpenCode CLI credential store** - an API key or active OAuth session; Console profiles read the single `opencode` integration, configured provider ids read their own integration (`opencode auth login <provider-id>`). Re-read once when the endpoint rejects a cached key as expired/revoked/invalid.
+2. **The OpenCode CLI credential store** - an API key or active OAuth session; Console profiles read the single `opencode` integration, configured provider ids read their own integration (`opencode auth login <provider-id>`). Re-read once when the endpoint rejects a cached key as expired/revoked/invalid. Host `credential.updated` / `credential.switched` events also clear the cached store entry immediately after a `/connect` or login change.
 3. **The legacy auth store** (`~/.local/share/opencode/auth.json`) - V1 installs and hand-planted keys; the V2 CLI no longer updates it.
 
 - `JEV_MODEL` sets the default judgment model (`opencode/jev-1.13-free`); the plugin's `model` option wins over the env, the env over the default. `fallbacks` extends that default into an ordered chain.
