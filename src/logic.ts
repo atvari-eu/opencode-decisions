@@ -307,7 +307,9 @@ export function fromHostDecisionAnswers(answers: unknown): Record<string, any> {
       )
     }
     if (item.type === "predicate") {
-      if (typeof item.probability !== "number") throw new Error(`jev: malformed probability for "${item.name}"`)
+      if (typeof item.probability !== "number" || !Number.isFinite(item.probability)) {
+        throw new Error(`jev: malformed probability for "${item.name}"`)
+      }
       out[item.name] = { type: "noul", noul: item.probability }
       continue
     }
@@ -328,6 +330,9 @@ export function fromHostDecisionAnswers(answers: unknown): Record<string, any> {
       continue
     }
     if (item.type === "score") {
+      if (typeof item.score !== "number" || !Number.isFinite(item.score)) {
+        throw new Error(`jev: malformed score for "${item.name}"`)
+      }
       out[item.name] = {
         type: "score",
         score: item.score,

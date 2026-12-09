@@ -74,6 +74,15 @@ describe("host decision question/answer translation", () => {
     )
   })
 
+  test("malformed probabilities and scores fail closed", () => {
+    expect(() => fromHostDecisionAnswers([{ type: "predicate", name: "q", probability: NaN }])).toThrow(
+      /malformed probability/,
+    )
+    expect(() => fromHostDecisionAnswers([{ type: "score", name: "q" }])).toThrow(/malformed score/)
+    expect(() => fromHostDecisionAnswers([{ type: "score", name: "q", score: "high" }])).toThrow(/malformed score/)
+    expect(() => fromHostDecisionAnswers([{ type: "score", name: "q", score: Infinity }])).toThrow(/malformed score/)
+  })
+
   test("ordered host answers map back to the name-keyed reply", () => {
     expect(
       fromHostDecisionAnswers([
