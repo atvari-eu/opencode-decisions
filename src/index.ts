@@ -725,6 +725,27 @@ function isHostShapeError(err: unknown): boolean {
   return HOST_SHAPE_PATTERN.test(message) && !/credentials are unavailable/i.test(message)
 }
 
+/** The host API takes no signal of its own. Race its promise against the
+ * caller's so a hung host cannot block a turn or an unbounded setup ping. */
+function withSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(new Error("jev: aborted"))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error("jev: aborted"))
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort)
+        reject(err)
+      },
+    )
+  })
+}
+
 function disableHostDecisions(reason: string): void {
   if (!HOST_DECISIONS) return
   console.log(`[jev] decision API: host response incompatible (${reason}) - using the direct System One route`)
@@ -1029,11 +1050,14 @@ async function hostJudge(
   }
   let result: any
   try {
-    result = await HOST_DECISIONS({
-      model: { providerID: target.providerID, id: target.id },
-      input,
-      questions: hostQuestions,
-    })
+    result = await withSignal(
+      HOST_DECISIONS({
+        model: { providerID: target.providerID, id: target.id },
+        input,
+        questions: hostQuestions,
+      }),
+      signal,
+    )
   } catch (err) {
     const message = String((err as Error)?.message ?? err)
     if (/credentials are unavailable/i.test(message)) {
@@ -1732,7 +1756,7 @@ async function checkDeployState(
   if (HOST_DECISIONS !== undefined && !target.endpoint) {
     if (!HOST_DECISIONS_READY) return { ok: true, fingerprint }
     try {
-      await hostJudge(target, PING_QUESTIONS, PING_STATE)
+      await hostJudge(target, PING_QUESTIONS, PING_STATE, AbortSignal.timeout(10_000))
       return { ok: true, fingerprint }
     } catch (err) {
       if (err instanceof HostDecisionApiShapeError) {
