@@ -1039,6 +1039,19 @@ truth. The registry-first order stays intact: host ids read the OpenCode
 provider registry before the catalog is consulted at all, and the late
 boot-resolution retry keeps that order.
 
+That registry is also the host's `enabled_providers` / `provider.use` policy
+surface: a denied provider is removed or marked `activation: "disabled"`, while
+the decision catalog and credential stores still name it. Decision models now
+share the gate routing already uses. Deployment resolution refuses a denied id
+before resolving an endpoint for it, the picker drops its rows whenever they
+are read, and a pin that predates the policy resolves to an endpoint-less
+target, so the judged call fails closed instead of judging on a provider the
+session does not serve. Decision call sites refresh the gate themselves: the
+registry is empty during user-plugin setup and can become decidable later, and
+routing may be disabled. An empty registry, one without `activation`, or a
+failed read decides nothing (fail open; a failed read keeps the last decidable
+set), and `JEV_ENDPOINT` / custom-URL deployments skip the registry entirely.
+
 Fetch discipline: once per process at init with a 10s timeout, mirrored
 into plugin storage; a failed fetch serves the storage snapshot (any age,
 because every candidate and endpoint is ping-verified before a judged call

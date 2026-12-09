@@ -8,6 +8,8 @@ The `provider` option selects the System One deployment judgments run against; i
 - **An explicit URL** (`https://…`, or loopback `http://127.0.0.1/…`) points at the endpoint directly; keys pair via `TYPESAFE_API_KEY` only.
 - **`JEV_ENDPOINT`** overrides everything endpoint-related and skips the provider registry.
 
+Decision models follow the host's provider allowlist too. When OpenCode's config sets `enabled_providers` (or a `provider.use` policy disables a provider), only providers the host still serves can supply judgment models: their rows disappear from `/jev-models`, pins to their decision models fail closed, and a `provider` option naming a denied provider cannot resolve an endpoint. The gate comes from the same provider registry the host trims, so a registry that is empty or lacks the per-provider `activation` field decides nothing (fail open); `JEV_ENDPOINT` and explicit URL deployments skip the registry and are unaffected.
+
 Example: point jev at an inference provider you already registered for chat, so judged calls run on the same deployment:
 
 ```jsonc

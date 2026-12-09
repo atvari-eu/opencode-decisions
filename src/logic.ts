@@ -4480,7 +4480,7 @@ export function deployFaultText(
     case "no-endpoint":
       return {
         kind,
-        message: `no endpoint resolved for provider "${host}" - register the provider in the opencode config or set JEV_ENDPOINT`,
+        message: `no endpoint resolved for provider "${host}" - register the provider in the opencode config or set JEV_ENDPOINT${detailS}`,
         surface: "jev: no endpoint resolved - register the provider or set JEV_ENDPOINT",
       }
     case "model":

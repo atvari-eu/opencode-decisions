@@ -530,8 +530,11 @@ let DECISION_TARGETS = new Map<string, DecisionTarget>()
 
 /** Every provider the decision catalog lists (plus the Go models endpoint for
  * opencode-go) whose credential resolves: the Console and Go keys, a host
- * provider's own key, or a credential in the CLI store. Credential reads are
- * read-only, so the last-auth provenance is restored afterwards. */
+ * provider's own key, or a credential in the CLI store. The host registry gate
+ * is applied by the picker and by `targetFor`, not here: a provider the host
+ * denies must still resolve to a fail-closed target rather than fall through
+ * to the deployment's own endpoint. Credential reads are read-only, so the
+ * last-auth provenance is restored afterwards. */
 async function discoverDecisionProviders(): Promise<void> {
   const ids = new Set(["opencode", "opencode-go", ...Object.keys(DECISION_INDEX)])
   const found = new Map<string, DecisionTarget>()
@@ -578,22 +581,46 @@ interface JudgeTarget {
   id: string
   endpoint: string | undefined
   chain: CredentialChain
+  /** The provider the host's allowlist denies, when that is why no endpoint
+   * resolved (the deployment provider or a decision-model provider). */
+  deniedProvider?: string
 }
 
 /** The deployment a model ref judges on: the deployment's own "<provider>/<id>"
  * refs (and bare ids from older pins or a custom "models" option) target the
  * resolved deployment; refs naming another discovered provider use that
- * provider's route and key chain. Under JEV_ENDPOINT every ref keeps the
- * override and fails closed at the endpoint's own model diagnostic. */
+ * provider's route and key chain. Both kinds check the host's provider gate,
+ * which can become decidable after setup. Under JEV_ENDPOINT every ref keeps
+ * the override and fails closed at the endpoint's own model diagnostic. */
 function targetFor(ref: string): JudgeTarget {
   const slash = ref.indexOf("/")
   const prefix = slash > 0 ? ref.slice(0, slash) : ""
   if (!process.env.JEV_ENDPOINT && prefix === PICKER_OWN_PROVIDER) {
-    return { id: ref.slice(slash + 1), endpoint: RESOLVED_ENDPOINT, chain: RESOLVED_CHAIN }
+    // A custom URL pins its endpoint directly and never consults the registry.
+    const denied = OPTIONS_PROVIDER?.kind !== "custom" && !hostProviderEnabled(prefix)
+    return {
+      id: ref.slice(slash + 1),
+      endpoint: denied ? undefined : RESOLVED_ENDPOINT,
+      chain: RESOLVED_CHAIN,
+      ...(denied ? { deniedProvider: prefix } : {}),
+    }
   }
   const provider = prefix ? DECISION_TARGETS.get(prefix) : undefined
   if (provider && !process.env.JEV_ENDPOINT) {
+    // Discovery can predate a decidable gate (config providers register after
+    // setup): a ref to a provider the host now denies fails closed rather than
+    // judging on a route the session does not serve.
+    if (!hostProviderEnabled(prefix)) {
+      return { id: ref.slice(slash + 1), endpoint: undefined, chain: provider.chain, deniedProvider: prefix }
+    }
     return { id: ref.slice(slash + 1), endpoint: provider.endpoint, chain: provider.chain }
+  }
+  // Bare ids (the default model, older pins, a flat "models" option) and refs
+  // naming an unknown provider target the deployment; they need the same gate
+  // check as its own prefixed refs.
+  const ownId = deploymentProviderId()
+  if (!process.env.JEV_ENDPOINT && ownId && !hostProviderEnabled(ownId)) {
+    return { id: ref, endpoint: undefined, chain: RESOLVED_CHAIN, deniedProvider: ownId }
   }
   return { id: ref, endpoint: process.env.JEV_ENDPOINT || RESOLVED_ENDPOINT, chain: RESOLVED_CHAIN }
 }
@@ -620,6 +647,12 @@ let OPTIONS_GO_PLAN: GoPlan = "go"
 let OPTIONS_POOL_PROVIDER: "opencode" | "opencode-go" | undefined = undefined
 let RESOLVED_ENDPOINT: string | undefined = CONSOLE_ENDPOINT
 let RESOLVED_CHAIN: CredentialChain = credentialChain(undefined)
+/** The host's provider allowlist (`enabled_providers` / `provider.use`), read
+ * from the registry that the host policy trims. Shared by routing and decision
+ * models: both catalogs can still list a denied provider's rows. Null means
+ * undecidable (fail open); an unreadable refresh keeps the last decidable set.
+ * Reset at each setup so one host's gate cannot leak into another. */
+const HOST_PROVIDER_GATE: { enabled: Set<string> | null } = { enabled: null }
 /** Provider prefix given to the deployment's own picker refs. Those refs
  * keep targeting the resolved deployment, not a second provider route. */
 let PICKER_OWN_PROVIDER = "opencode"
@@ -673,6 +706,13 @@ function providerOptionText(option: ProviderOption): string {
   return option.id
 }
 
+/** Id of the deployment provider, or the Console default with no option. A
+ * custom URL has no provider id. */
+function deploymentProviderId(): string {
+  if (!OPTIONS_PROVIDER) return "opencode"
+  return OPTIONS_PROVIDER.kind === "custom" ? "" : OPTIONS_PROVIDER.id
+}
+
 function resolveModel(): string {
   return OPTIONS_MODEL || process.env.JEV_MODEL || "opencode/jev-1.13-free"
 }
@@ -683,8 +723,7 @@ function resolveModel(): string {
 function fingerprintOfModel(model: string): string {
   const target = targetFor(model)
   if (!target.endpoint) {
-    const id = OPTIONS_PROVIDER?.kind === "host" ? OPTIONS_PROVIDER.id : ""
-    return deploymentFingerprint(`unresolved:${id}|${model}`, model)
+    return deploymentFingerprint(`unresolved:${deploymentProviderId()}|${model}`, model)
   }
   return deploymentFingerprint(target.endpoint, model)
 }
@@ -963,6 +1002,22 @@ function deployHost(endpoint: string): string {
  * wrapper; any failure resolves undefined and the init check reports it. */
 function providerBaseURL(ctx: any, id: string): Promise<string | undefined> {
   return resolveProviderBaseURL(ctx, id)
+}
+
+/** Re-read the host's provider allowlist from the registry. An empty registry,
+ * one without the V2 `activation` shape, or a failed read decides nothing; the
+ * last decidable set survives a failed read. Every consumer refreshes before
+ * deciding, because config providers register after user-plugin setup. */
+async function refreshHostProviderGate(ctx: any): Promise<void> {
+  try {
+    const enabled = enabledProvidersOf(await (ctx as any).provider?.list?.())
+    if (enabled) HOST_PROVIDER_GATE.enabled = enabled
+  } catch {}
+}
+
+/** True when the host still serves `id`, or when the registry could not decide. */
+function hostProviderEnabled(id: string): boolean {
+  return !HOST_PROVIDER_GATE.enabled || HOST_PROVIDER_GATE.enabled.has(id)
 }
 
 // Decision-model discovery (models.dev catalog slice at type=decision):
@@ -1430,8 +1485,11 @@ function uniqueCandidates(candidates: readonly Candidate[]): Candidate[] {
  * as the documented last resort). The decision catalog is fetched once per
  * process, after the JEV_ENDPOINT and URL branches (those pin the endpoint
  * and need no catalog); a snapshot in plugin storage answers
- * when models.dev is unreachable. An unresolved host id leaves the endpoint
- * undefined so the deployment check fails closed with the remedy. */
+ * when models.dev is unreachable. A provider the host's registry denies
+ * (`enabled_providers` / `provider.use`) is not a decision-model deployment:
+ * its endpoint stays unresolved and every judged call fails closed, the same
+ * as an unregistered id. An unresolved host id leaves the endpoint undefined
+ * so the deployment check fails closed with the remedy. */
 async function resolveDeploymentEndpoint(ctx: any): Promise<void> {
   RESOLVED_CHAIN = credentialChain(OPTIONS_PROVIDER)
   if (process.env.JEV_ENDPOINT) {
@@ -1442,10 +1500,18 @@ async function resolveDeploymentEndpoint(ctx: any): Promise<void> {
     RESOLVED_ENDPOINT = OPTIONS_PROVIDER.endpoint
     return
   }
+  await refreshHostProviderGate(ctx)
   await fetchDecisionIndex(ctx)
   await loadGoDecisions()
   await discoverDecisionProviders()
   if (OPTIONS_PROVIDER?.kind === "host") {
+    if (!hostProviderEnabled(OPTIONS_PROVIDER.id)) {
+      RESOLVED_ENDPOINT = undefined
+      console.log(
+        `[jev] provider: ${OPTIONS_PROVIDER.id} is not enabled in this OpenCode config - judged calls fail closed until it is enabled or JEV_ENDPOINT is set`,
+      )
+      return
+    }
     const baseURL = await providerBaseURL(ctx, OPTIONS_PROVIDER.id)
     if (baseURL) {
       RESOLVED_ENDPOINT = systemoneRoute(baseURL)
@@ -1475,6 +1541,13 @@ async function resolveDeploymentEndpoint(ctx: any): Promise<void> {
   // registry has nothing to read for them); the baked product route is the
   // last resort when discovery answered nothing.
   const consoleId = OPTIONS_PROVIDER?.kind === "console" ? OPTIONS_PROVIDER.id : "opencode"
+  if (!hostProviderEnabled(consoleId)) {
+    RESOLVED_ENDPOINT = undefined
+    console.log(
+      `[jev] provider: ${consoleId} is not enabled in this OpenCode config - judged calls fail closed until it is enabled or JEV_ENDPOINT is set`,
+    )
+    return
+  }
   const catalogEndpoint = decisionEndpointFor(consoleId)
   if (catalogEndpoint) {
     RESOLVED_ENDPOINT = catalogEndpoint
@@ -1530,18 +1603,23 @@ async function checkDeployState(
 ): Promise<
   { ok: true; fingerprint: string } | { ok: false; fingerprint: string; fault: DeploymentFault & { fingerprint: string } }
 > {
-  // An unresolved host id (no registry entry, no env override, no URL form)
-  // fails closed on its own remedy instead of pinging a mismatched endpoint.
+  // An unresolved provider (no registry entry, no env override, no URL form,
+  // or denied by the host's enabled_providers) fails closed on its own remedy
+  // instead of pinging a mismatched endpoint.
   const model = requestedModel ?? resolveModel()
   const target = targetFor(model)
   const fingerprint = fingerprintOfModel(model)
   if (!target.endpoint) {
-    const id = OPTIONS_PROVIDER?.kind === "host" ? OPTIONS_PROVIDER.id : ""
+    const id = deploymentProviderId()
+    const denied = target.deniedProvider ?? (id && !hostProviderEnabled(id) ? id : undefined)
+    const detail = denied
+      ? "provider is disabled by enabled_providers or not registered in the host's provider registry"
+      : undefined
     return {
       ok: false,
       fingerprint,
       fault: {
-        ...deployFaultText("no-endpoint", { host: id, model }),
+        ...deployFaultText("no-endpoint", { host: denied ?? id, model, detail }),
         fingerprint,
       },
     }
@@ -1848,6 +1926,9 @@ export default Plugin.define({
   id: "atvari.jev",
   async setup(ctx: any) {
     const o: any = (ctx as any).options ?? {}
+    // A fresh host starts undecidable; a previous setup's allowlist must not
+    // deny its providers before the first registry read.
+    HOST_PROVIDER_GATE.enabled = null
     const modelOption = typeof o.model === "string" && o.model.trim() !== "" ? o.model.trim() : undefined
     if (modelOption) {
       OPTIONS_MODEL = modelOption
@@ -2046,10 +2127,8 @@ export default Plugin.define({
     // Usable pool keys per auto entry, recorded by the prompt hook. The
     // history restores (emergency move, wake) may only target these models.
     const routePoolKeys = new Map<string, Set<string>>()
-    // Provider allowlist from the host registry, shared by the prompt-time
-    // gate and the history-based wake exits. Null means undecidable (fail
-    // open); a failed refresh keeps the last decidable set.
-    const providerGate: { enabled: Set<string> | null } = { enabled: null }
+    // Routing shares HOST_PROVIDER_GATE with decision models: both read the
+    // same allowlist the host applies to normal models.
     // A kind's built-in cut comes from that kind's built-in entry, so inlining
     // `pool` on `default`/`review` shapes the pair every `pool: true` entry
     // draws from; a disabled entry still owns it.
@@ -2278,12 +2357,15 @@ export default Plugin.define({
     // at user-plugin setup, present at the first tool execute). Retry the
     // local registry reads once per judged call until resolution lands,
     // re-running the deployment ping after a late resolve; everything still
-    // fails closed when it never resolves.
+    // fails closed when it never resolves, including when the allowlist still
+    // denies the id (the registry may only gain entries after setup).
     async function lateResolveDeployment(): Promise<boolean> {
       if (RESOLVED_ENDPOINT || OPTIONS_PROVIDER?.kind !== "host") return false
       if (LATE_RESOLVE_INFLIGHT) return LATE_RESOLVE_INFLIGHT
       LATE_RESOLVE_INFLIGHT = (async () => {
         try {
+          await refreshHostProviderGate(ctx)
+          if (!hostProviderEnabled(OPTIONS_PROVIDER.id)) return false
           const baseURL = await resolveProviderBaseURL(ctx, OPTIONS_PROVIDER.id)
           // Registry first; the decision catalog fills registry gaps even on
           // the late path (the init fetch already filled the in-memory index).
@@ -2362,6 +2444,9 @@ export default Plugin.define({
       sessionID?: string,
       longContext = false,
     ): Promise<{ reply: JevReply; cached: boolean }> {
+      // Routing may be disabled, so its prompt-time refresh is not guaranteed;
+      // judged calls re-read the gate before choosing a target.
+      await refreshHostProviderGate(ctx)
       // The chain is the effective primary (a session pin wins over the
       // options/env/default) followed by the configured fallbacks. Every
       // member is deployment-verified; a retryable failure advances, a
@@ -2468,6 +2553,11 @@ export default Plugin.define({
     // passed the same ping as the init check sticks, so a typo dies in the
     // dialog, not on the next judged call. Precedence: a session pin wins
     // over the options' "model".
+    // Config providers register after user-plugin setup, so re-read the host
+    // allowlist here rather than relying on the init-time snapshot. Env and
+    // custom-URL deployments skip the registry entirely and keep all refs.
+    await refreshHostProviderGate(ctx)
+    const gateApplies = !process.env.JEV_ENDPOINT && OPTIONS_PROVIDER?.kind !== "custom"
     // The catalog identity of the deployment: Console profiles key on their
     // id (the catalog has no "opencode-go" record - its fallback is the
     // minimal default), host ids key on their own id, custom URLs have no
@@ -2483,7 +2573,8 @@ export default Plugin.define({
     const ownEntry = !catalogId || catalogId === "opencode-go" ? undefined : DECISION_INDEX[catalogId]
     const ownCatalog = catalogId === "opencode-go" ? GO_DECISIONS : ownEntry?.models
     const ownNames = catalogId === "opencode-go" ? GO_DECISION_NAMES : ownEntry?.names
-    const PICK_MODELS = normalizePickerModels(o.models, ownCatalog)
+    const providerAllowed = (id: string): boolean => !gateApplies || hostProviderEnabled(id)
+    const PICK_MODELS = providerAllowed(ownId) ? normalizePickerModels(o.models, ownCatalog) : []
     // A custom "models" option stays one flat list. Otherwise every candidate
     // is a "<provider>/<id>" ref: the deployment's own models first, then the
     // decision models of every other configured provider, each in its section.
@@ -2498,7 +2589,7 @@ export default Plugin.define({
             ...(ownNames?.[id] ? { name: ownNames[id] } : {}),
           })),
           ...[...DECISION_TARGETS].flatMap(([provider, target]) =>
-            provider === ownId
+            provider === ownId || !providerAllowed(provider)
               ? []
               : target.models.map((id) => ({
                   id: `${provider}/${id}`,
@@ -2508,11 +2599,22 @@ export default Plugin.define({
           ),
         ]
       : PICK_MODELS.map((id) => ({ id }))
+    // The catalog rows are a setup-time snapshot, but the registry can become
+    // decidable later (config providers register after user-plugin setup), so
+    // apply the allowlist when the rows are read, not when they are built.
+    const pickerRows = (): typeof PICK_ROWS => {
+      if (!gateApplies) return PICK_ROWS
+      return PICK_ROWS.filter((row) => {
+        const slash = row.id.indexOf("/")
+        return hostProviderEnabled(slash > 0 ? row.id.slice(0, slash) : PICKER_OWN_PROVIDER)
+      })
+    }
 
     const setModelPin = async (sessionID: string, modelID: string): Promise<JevSetResult> => {
       const sid = typeof sessionID === "string" ? sessionID.trim() : ""
       const model = typeof modelID === "string" ? modelID.trim() : ""
       if (!sid || !model) return { ok: false, message: "missing sessionID or model" }
+      await refreshHostProviderGate(ctx)
       // The ping result is cached per fingerprint, so a repeated broken pick
       // fails instantly without re-hitting the deployment.
       const verdict = await deployVerdict(model)
@@ -2674,9 +2776,10 @@ export default Plugin.define({
             describe: async (input: any): Promise<JevModelsInfo> => {
               const sessionID = typeof input?.sessionID === "string" ? input.sessionID : ""
               const pin = sessionID ? await pinOf(sessionID) : undefined
+              await refreshHostProviderGate(ctx)
               const info: JevModelsInfo = {
                 base: resolveModel(),
-                models: describeModelRows(PICK_ROWS, (id) => {
+                models: describeModelRows(pickerRows(), (id) => {
                   const cached = DEPLOY_VERDICTS.get(fingerprintOfModel(id))
                   return cached && !cached.ok ? cached.fault?.message : undefined
                 }),
@@ -2710,6 +2813,7 @@ export default Plugin.define({
             // enabled features, and both routing pools (computed on demand).
             status: async (input: any): Promise<JevStatusInfo> => {
               const sessionID = typeof input?.sessionID === "string" ? input.sessionID : ""
+              await refreshHostProviderGate(ctx)
               const pick = sessionID ? await pinOf(sessionID) : undefined
               const effective = pick || resolveModel()
               // Health reflects the whole judgment chain: a dead primary with a
@@ -2816,7 +2920,7 @@ export default Plugin.define({
                     ? { fault: primaryVerdict?.fault?.message ?? "deployment not checked yet" }
                     : {}),
                 },
-                models: describeModelRows(PICK_ROWS, (id) => {
+                models: describeModelRows(pickerRows(), (id) => {
                   const cached = DEPLOY_VERDICTS.get(fingerprintOfModel(id))
                   return cached && !cached.ok ? cached.fault?.message : undefined
                 }),
@@ -2983,14 +3087,8 @@ export default Plugin.define({
       // with every catalog refresh, not snapshotted at setup: config providers
       // register after user-plugin setup, so a cached early read would deny
       // them later. A failed read keeps the last decidable set.
-      const refreshProviderGate = async (): Promise<void> => {
-        try {
-          const enabled = enabledProvidersOf(await (ctx as any).provider?.list?.())
-          if (enabled) providerGate.enabled = enabled
-        } catch {}
-      }
       const providerEnabled = (providerID: string): boolean =>
-        providerGate.enabled ? providerGate.enabled.has(providerID) : true
+        HOST_PROVIDER_GATE.enabled ? HOST_PROVIDER_GATE.enabled.has(providerID) : true
       const refreshListIndex = async (): Promise<void> => {
         try {
           const listed: any = await (ctx as any).model?.list?.()
@@ -2998,7 +3096,7 @@ export default Plugin.define({
           listIndex.map = new Map(data.map((m: any) => [`${m.providerID}/${m.id}`, m]))
           listIndex.at = Date.now()
         } catch {}
-        await refreshProviderGate()
+        await refreshHostProviderGate(ctx)
       }
       await refreshListIndex()
       // Same idea as the leaderboard below: the workspace privacy switches are
@@ -3056,7 +3154,7 @@ export default Plugin.define({
       // restricted to providers the host still serves. The default pool ranks
       // this and nothing else.
       const consolePool = (): PoolModel[] => {
-        return consoleCatalogModels(listIndex.map?.values() ?? [], providerGate.enabled)
+        return consoleCatalogModels(listIndex.map?.values() ?? [], HOST_PROVIDER_GATE.enabled)
       }
 
       // The pool an entry routes from: the Console catalog ranked by public
@@ -3188,8 +3286,8 @@ export default Plugin.define({
           if (usable.length === 0) {
             if (declared.length === 0) {
               const consoleServed =
-                !providerGate.enabled ||
-                ["opencode", "opencode-go"].some((id) => providerGate.enabled!.has(id))
+                !HOST_PROVIDER_GATE.enabled ||
+                ["opencode", "opencode-go"].some((id) => HOST_PROVIDER_GATE.enabled!.has(id))
               reason =
                 entry.usePool && consolePool().length === 0
                   ? consoleServed
@@ -3513,7 +3611,7 @@ export default Plugin.define({
               AUTO_PROVIDER,
               pin,
               routePoolKeys.get(candidateKey(entry)) ?? new Set(),
-              providerGate.enabled,
+              HOST_PROVIDER_GATE.enabled,
             )
             if (emergency) {
               try {
@@ -3633,7 +3731,7 @@ export default Plugin.define({
                 AUTO_PROVIDER,
                 pin,
                 routePoolKeys.get(candidateKey(entry)) ?? new Set(),
-                providerGate.enabled,
+                HOST_PROVIDER_GATE.enabled,
               )
               if (emergency) {
                 const variantLabel = emergency.variant ? `@${emergency.variant}` : ""
@@ -5379,7 +5477,7 @@ export default Plugin.define({
           AUTO_PROVIDER,
           wakePin,
           await routePoolKeysOf(entry),
-          providerGate.enabled,
+          HOST_PROVIDER_GATE.enabled,
         )
         if (!emergency) return false
         await (ctx as any).session.switchModel({
