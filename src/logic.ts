@@ -3659,9 +3659,14 @@ export function footerAutoLabel(
 // ---------------------------------------------------------------------------
 
 // Last-resort picker candidates for boots where neither the decision catalog
-// nor its storage snapshot answers: the long-established OpenCode Console
-// models. jev-1.13 bills Console credits, "-free" is the default no-cost tier.
-export const PICKER_DEFAULT_MODELS = ["jev-1.13-free", "jev-1.13"]
+// nor its storage snapshot answers: full refs to the Console models (jev-1.13
+// bills Console credits, "-free" is the default no-cost tier) and the Go plan's
+// decision model, so each routes to its own deployment.
+export const PICKER_DEFAULT_MODELS = [
+  "opencode/jev-1.13-free",
+  "opencode/jev-1.13",
+  "opencode-go/jev-1.14",
+]
 
 /** Candidate ids for the /jev-models picker: a "models" plugin option replaces
  * the discovery list with operator-chosen ids (custom deployments); strings
@@ -4230,58 +4235,78 @@ export function parseDecisionIndex(json: unknown): Record<string, DecisionProvid
 // explicit http(s) endpoint URL
 //
 // Endpoints resolve from live sources, never a per-provider baked table:
-//   - host-registered ids (opencode.json providers) resolve through the
-//     OpenCode provider registry at init: settings.baseURL joined with the
-//     System One route ("/systemone" suffix, appended unless present).
+//   - host-registered ids (opencode.json providers, including custom ones)
+//     resolve through the OpenCode provider registry: settings.baseURL joined
+//     with the System One route ("/systemone" suffix, appended unless present).
+//     Their decision models are the entries typed "decision" in that provider's
+//     models map, so a local llama.cpp deployment needs no plugin option.
 //   - the Console ids ("opencode", "opencode-go") keep the OpenCode System
 //     One product endpoint below: the console chat baseURL does not serve
 //     System One itself (checked live), so there is nothing in the registry
 //     to derive it from.
-//   - explicit URLs are the operator's endpoint as given (plain http only
-//     for loopback hosts - local dev deployments stay usable, a key must
-//     not travel unencrypted over the open network).
 //
 // Credential pairing follows the same sources: Console ids use the Console
 // credential chain; host ids pair with their own integration entry (the CLI
 // auth-export store lists any logged-in integration, e.g. a provider's API
-// key added with `opencode auth login`); explicit URLs carry no id, so only
-// the deployment-agnostic env key applies.
+// key added with `opencode auth login`). JEV_ENDPOINT overrides the endpoint
+// for every ref and skips the CLI store.
 // ---------------------------------------------------------------------------
 
 export const CONSOLE_SYSTEMONE = "https://opencode.ai/inference/systemone/v1/systemone"
 
-export type ProviderOption =
-  | { kind: "console"; id: "opencode" | "opencode-go" }
-  | { kind: "host"; id: string }
-  | { kind: "custom"; endpoint: string }
+export interface DecisionProviderTarget {
+  id: string
+  endpoint: string
+  models: string[]
+  names?: Record<string, string>
+  name?: string
+}
 
-/** Parses the `provider` plugin option: "opencode"/"opencode-go" (Console
- * profiles), any other non-empty string (a host-registered provider id,
- * resolved through the OpenCode provider registry at init), or an http(s)
- * URL (explicit deployment endpoint). Unknown shapes (numbers, whitespace,
- * unparseable URLs, non-loopback http) return undefined - the plugin keeps
- * the default deployment and logs a hint, never guesses. */
-export function parseProviderOption(raw: unknown): ProviderOption | undefined {
-  if (typeof raw !== "string") return undefined
-  const value = raw.trim()
-  if (!value) return undefined
-  if (value === "opencode" || value === "opencode-go") return { kind: "console", id: value }
-  if (/^https?:\/\//i.test(value)) {
-    try {
-      const url = new URL(value)
-      if (url.search) return undefined
-      const loopback =
-        url.hostname === "localhost" ||
-        url.hostname === "127.0.0.1" ||
-        url.hostname === "::1" ||
-        url.hostname === "[::1]"
-      if (url.protocol !== "https:" && !loopback) return undefined
-      return { kind: "custom", endpoint: url.toString().replace(/\/$/, "") }
-    } catch {
-      return undefined
+/** Decision models declared by OpenCode's provider registry, including custom
+ * providers from opencode.json. Handles the client's { data } wrapper, both
+ * ProviderRecord.provider and flat entries, and models held as a map, object
+ * or array. Only entries typed "decision" count; a provider without a baseURL
+ * or decision models is skipped. */
+export function decisionProvidersFromRegistry(registry: unknown): DecisionProviderTarget[] {
+  const raw = unwrapEnvelope(registry)
+  const entries: Array<[string, any]> = Array.isArray(raw)
+    ? raw.map((entry: any) => [typeof entry?.id === "string" ? entry.id : "", entry])
+    : raw && typeof raw === "object"
+      ? Object.entries(raw as Record<string, any>)
+      : []
+  const out: DecisionProviderTarget[] = []
+  for (const [key, value] of entries) {
+    const record = value?.data ?? value
+    const info = record?.provider ?? record
+    const id = typeof info?.id === "string" && info.id ? info.id : key
+    const baseURL = info?.settings?.baseURL
+    if (!id || typeof baseURL !== "string" || baseURL.trim() === "") continue
+    const rawModels = record?.models ?? info?.models
+    const pairs: Array<[string, any]> = rawModels instanceof Map
+      ? [...rawModels.entries()]
+      : Array.isArray(rawModels)
+        ? rawModels.map((model: any) => [typeof model?.id === "string" ? model.id : "", model])
+        : rawModels && typeof rawModels === "object"
+          ? Object.entries(rawModels as Record<string, any>)
+          : []
+    const models: string[] = []
+    const names: Record<string, string> = {}
+    for (const [modelKey, model] of pairs) {
+      const modelID = typeof model?.id === "string" && model.id ? model.id : modelKey
+      if (!modelID || model?.type !== "decision") continue
+      if (!models.includes(modelID)) models.push(modelID)
+      if (typeof model?.name === "string" && model.name) names[modelID] = model.name
     }
+    if (models.length === 0) continue
+    out.push({
+      id,
+      endpoint: systemoneRoute(baseURL),
+      models,
+      ...(Object.keys(names).length > 0 ? { names } : {}),
+      ...(typeof info?.name === "string" && info.name ? { name: info.name } : {}),
+    })
   }
-  return { kind: "host", id: value }
+  return out
 }
 
 /** Parses the `poolProvider` plugin option: "opencode" (the pay-as-you-go
@@ -4320,31 +4345,26 @@ export interface CredentialChain {
 
 const GENERIC_ENV_KEYS = ["TYPESAFE_API_KEY"]
 
-/** Chain for a resolved provider option (undefined = the default Console
- * deployment). Console ids use the Console credential (integration
- * "opencode", the single Console integration the V2 CLI exposes); host ids
- * pair with their own integration of the same id; explicit URLs carry no
- * id, so only the deployment-agnostic env key applies - a Console key must
- * never silently pair with a foreign endpoint. */
-export function credentialChain(option: ProviderOption | undefined): CredentialChain {
-  if (!option || option.kind === "console") {
-    if (option?.id === "opencode-go") {
-      return {
-        envKeys: ["OPENCODE_GO_API_KEY"],
-        cliIntegration: "opencode",
-        legacyId: "opencode-go",
-      }
-    }
+/** Chain for a provider id (undefined = the default Console deployment).
+ * Console ids use the Console credential (integration "opencode", the single
+ * Console integration the V2 CLI exposes); configured provider ids pair with
+ * their own integration of the same id. */
+export function credentialChain(providerID?: string): CredentialChain {
+  if (!providerID || providerID === "opencode") {
     return {
       envKeys: GENERIC_ENV_KEYS.concat("OPENCODE_API_KEY"),
       cliIntegration: "opencode",
       legacyId: "opencode",
     }
   }
-  if (option.kind === "host") {
-    return { envKeys: GENERIC_ENV_KEYS, cliIntegration: option.id, legacyId: option.id }
+  if (providerID === "opencode-go") {
+    return {
+      envKeys: ["OPENCODE_GO_API_KEY"],
+      cliIntegration: "opencode",
+      legacyId: "opencode-go",
+    }
   }
-  return { envKeys: GENERIC_ENV_KEYS, cliIntegration: undefined, legacyId: undefined }
+  return { envKeys: GENERIC_ENV_KEYS, cliIntegration: providerID, legacyId: providerID }
 }
 
 /** Deployment fingerprint for config-change surfacing: endpoint + model

@@ -1,4 +1,4 @@
-// Provider deployment tests: provider option parsing, the registry-based
+// Provider deployment tests: registry-based decision-model discovery and
 // endpoint derivation, credential chains, failure classification, init-fault
 // composition and the surfacing titles. Pure logic, no plugin host, no network.
 
@@ -7,57 +7,67 @@ import {
   classifyJevFailure,
   CONSOLE_SYSTEMONE,
   credentialChain,
+  decisionProvidersFromRegistry,
   deployFaultText,
   deploymentFingerprint,
   findRegistryProvider,
   inlineScreenFailure,
   jevUserError,
-  parseProviderOption,
   providerInfoBaseURL,
   resolveProviderBaseURL,
   surfaceTitle,
   systemoneRoute,
-  type ProviderOption,
 } from "../src/logic"
 
-describe("parseProviderOption", () => {
-  test("console ids", () => {
-    expect(parseProviderOption("opencode")).toEqual({ kind: "console", id: "opencode" })
-    expect(parseProviderOption("opencode-go")).toEqual({ kind: "console", id: "opencode-go" })
+describe("decisionProvidersFromRegistry", () => {
+  const local = {
+    id: "local",
+    name: "Local",
+    settings: { baseURL: "http://127.0.0.1:8080/v1" },
+    models: {
+      "Laya-421M": { name: "Laya 421M", type: "decision" },
+      "Kev-4B": { name: "Kev 4B", type: "decision" },
+      "gemma-4": { name: "Gemma 4", type: "chat" },
+    },
+  }
+
+  test("custom providers keep only decision-typed models and derive /systemone", () => {
+    expect(decisionProvidersFromRegistry([local])).toEqual([
+      {
+        id: "local",
+        endpoint: "http://127.0.0.1:8080/v1/systemone",
+        models: ["Laya-421M", "Kev-4B"],
+        names: { "Laya-421M": "Laya 421M", "Kev-4B": "Kev 4B" },
+        name: "Local",
+      },
+    ])
   })
 
-  test("any other id is a host-registered provider, resolved through the registry", () => {
-    expect(parseProviderOption("acme")).toEqual({ kind: "host", id: "acme" })
-    expect(parseProviderOption("console-acme-eu")).toEqual({
-      kind: "host",
-      id: "console-acme-eu",
-    })
-  })
-
-  test("http(s) URL becomes an explicit endpoint, trailing slash trimmed", () => {
+  test("V2 ProviderRecord.provider, { data } wrappers and Map models are read", () => {
+    const models = new Map([
+      ["Kev-0.8B", { id: "Kev-0.8B", type: "decision" }],
+      ["chat", { id: "chat", type: "chat" }],
+    ])
     expect(
-      parseProviderOption("https://api.example.com/inference/v1/systemone"),
-    ).toEqual({
-      kind: "custom",
-      endpoint: "https://api.example.com/inference/v1/systemone",
-    })
-    const parsed = parseProviderOption("https://api.example.com/x/")
-    expect(parsed?.kind === "custom" ? parsed.endpoint : undefined).toBe("https://api.example.com/x")
+      decisionProvidersFromRegistry({
+        data: [{ id: "local", provider: { name: "Local", settings: { baseURL: "http://127.0.0.1:8080/v1" } }, models }],
+      }),
+    ).toEqual([
+      {
+        id: "local",
+        endpoint: "http://127.0.0.1:8080/v1/systemone",
+        models: ["Kev-0.8B"],
+        name: "Local",
+      },
+    ])
   })
 
-  test("plain http only for loopback hosts", () => {
-    expect(parseProviderOption("http://127.0.0.1:8080/v1/systemone")?.kind).toBe("custom")
-    expect(parseProviderOption("http://localhost:8080/v1/systemone")?.kind).toBe("custom")
-    expect(parseProviderOption("http://api.example.com/v1/systemone")).toBeUndefined()
-  })
-
-  test("unknown shapes stay undefined, never guessed", () => {
-    expect(parseProviderOption("")).toBeUndefined()
-    expect(parseProviderOption("   ")).toBeUndefined()
-    expect(parseProviderOption(undefined)).toBeUndefined()
-    expect(parseProviderOption(42)).toBeUndefined()
-    expect(parseProviderOption("https://a.example.com/x?query=1")).toBeUndefined()
-    expect(parseProviderOption("https://")).toBeUndefined()
+  test("providers without a baseURL or decision models are skipped", () => {
+    expect(decisionProvidersFromRegistry([{ id: "local", models: local.models }])).toEqual([])
+    expect(
+      decisionProvidersFromRegistry([{ id: "local", settings: local.settings, models: { chat: { type: "chat" } } }]),
+    ).toEqual([])
+    expect(decisionProvidersFromRegistry(undefined)).toEqual([])
   })
 })
 
@@ -198,8 +208,8 @@ describe("systemoneRoute", () => {
 })
 
 describe("credentialChain", () => {
-  test("console opencode: Console chain (TYPESAFE then OPENCODE env, CLI 'opencode', legacy entry)", () => {
-    expect(credentialChain({ kind: "console", id: "opencode" })).toEqual({
+  test("opencode: Console chain (TYPESAFE then OPENCODE env, CLI 'opencode', legacy entry)", () => {
+    expect(credentialChain("opencode")).toEqual({
       envKeys: ["TYPESAFE_API_KEY", "OPENCODE_API_KEY"],
       cliIntegration: "opencode",
       legacyId: "opencode",
@@ -207,31 +217,23 @@ describe("credentialChain", () => {
   })
 
   test("opencode-go: Go env key, same Console CLI integration, own legacy entry", () => {
-    expect(credentialChain({ kind: "console", id: "opencode-go" })).toEqual({
+    expect(credentialChain("opencode-go")).toEqual({
       envKeys: ["OPENCODE_GO_API_KEY"],
       cliIntegration: "opencode",
       legacyId: "opencode-go",
     })
   })
 
-  test("host ids pair with their own integration (CLI store lists logged-in providers)", () => {
-    expect(credentialChain({ kind: "host", id: "acme" })).toEqual({
+  test("configured ids pair with their own integration (CLI store lists logged-in providers)", () => {
+    expect(credentialChain("local")).toEqual({
       envKeys: ["TYPESAFE_API_KEY"],
-      cliIntegration: "acme",
-      legacyId: "acme",
+      cliIntegration: "local",
+      legacyId: "local",
     })
   })
 
-  test("explicit URLs carry no id - only the deployment-agnostic env key", () => {
-    expect(credentialChain({ kind: "custom", endpoint: "https://x/y" })).toEqual({
-      envKeys: ["TYPESAFE_API_KEY"],
-      cliIntegration: undefined,
-      legacyId: undefined,
-    })
-  })
-
-  test("undefined option = default Console deployment", () => {
-    expect(credentialChain(undefined)).toEqual(credentialChain({ kind: "console", id: "opencode" }))
+  test("no id = default Console deployment", () => {
+    expect(credentialChain(undefined)).toEqual(credentialChain("opencode"))
   })
 })
 
@@ -381,6 +383,3 @@ describe("jevUserError on live deployment diagnostics", () => {
   })
 })
 
-// keep the ProviderOption type import used (compile-shape sanity)
-const optionShape: ProviderOption = { kind: "host", id: "x" }
-test("ProviderOption shape", () => expect(optionShape.kind).toBe("host"))

@@ -21,10 +21,10 @@ Clean verdicts cost nothing: a passing screen, a delegated approval, or a likely
 ## Requirements
 
 - [OpenCode 2](https://opencode.ai/v2/docs)
-- Access to a decision-model deployment; the plugin speaks the System One interface. With the default Console endpoint, credentials resolve per call: `TYPESAFE_API_KEY` / `OPENCODE_API_KEY`, then your `opencode auth login` session, then the legacy auth store. Other deployments resolve from your provider config at startup. Paid models bill the responsible deployment's account (402 on empty funds; a configured fallback model on the same deployment may still be tried).
+- Access to a decision-model deployment; the plugin speaks the System One interface. With the default Console endpoint, credentials resolve per call: `TYPESAFE_API_KEY` / `OPENCODE_API_KEY`, then your `opencode auth login` session, then the legacy auth store. Other deployments resolve from full `<provider>/<id>` refs through your OpenCode provider config. Paid models bill the responsible deployment's account (402 on empty funds; a configured fallback model on the same deployment may still be tried).
 - No specific model provider is required; the plugin only adds tools and guards around your existing setup.
 
-The deployment is ping-verified at plugin start, and a fault that leaves no usable judgment model (chain primary and fallbacks alike) fails every judged feature closed. Decision models follow your OpenCode `enabled_providers` allowlist too: a provider the host does not serve cannot supply judgment models. Details: [Provider & credentials](docs/provider.md).
+The deployment is ping-verified at plugin start, and a fault that leaves no usable judgment model (chain primary and fallbacks alike) fails every judged feature closed. Every provider configured in OpenCode with `type: "decision"` models is offered in `/jev-models`; the routing allowlist does not filter that picker. Details: [Provider & credentials](docs/provider.md).
 
 ## Install
 
@@ -129,7 +129,6 @@ Screening, scrubbing, the judgment tools (including `jev_find`), and the command
 | `fallbacks` | none | [Provider](docs/provider.md#judgment-model-fallbacks) |
 | `fallbackCooldownMs` | `3600000` (1 h) | [Provider](docs/provider.md#judgment-model-fallbacks) |
 | `fallbackNotify` | `true` | [Provider](docs/provider.md#judgment-model-fallbacks) |
-| `provider` | `"opencode"` (Console) | [Provider](docs/provider.md) |
 | `routes` | `{ "default": {}, "review": {} }`; extra keys become picker entries; each entry's Console cut inlines under `pool` | [Model routing](docs/routing.md) |
 | `agents` | `{ "build": {}, "plan": {}, "explore": {} }`; extra keys become agent profiles | [Model routing](docs/routing.md#agent-profiles) |
 | `auto` | deprecated alias for `routes` | [Model routing](docs/routing.md) |

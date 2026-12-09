@@ -72,6 +72,18 @@ const DECISION_CATALOG = {
   },
 }
 
+const REGISTRY = [
+  {
+    id: "otherp",
+    name: "Other Provider",
+    settings: { baseURL: "https://host.test/v1" },
+    models: {
+      "jev-h1": { name: "Host One", type: "decision" },
+      "jev-h2": { name: "Host Two", type: "decision" },
+    },
+  },
+]
+
 const GO_CATALOG = {
   data: [
     {
@@ -173,7 +185,7 @@ async function boot(options: Record<string, unknown> = {}, env: Record<string, s
     },
     tool: { transform: transformNs, hook: async () => () => undefined },
     model: { transform: transformNs, list: async () => ({ data: [] }), get: async () => null },
-    provider: { transform: transformNs, get: async () => null, list: async () => ({ data: [] }) },
+    provider: { transform: transformNs, get: async () => null, list: async () => ({ data: REGISTRY }) },
     session: {
       hook: async () => () => undefined,
       get: async () => undefined,
@@ -197,10 +209,7 @@ async function boot(options: Record<string, unknown> = {}, env: Record<string, s
     client: {},
   }
   stubFetch()
-  // Pin the deployment explicitly: other test files leave module state
-  // (OPTIONS_PROVIDER) pointing at their own fake provider, and this file
-  // must not inherit it.
-  await (plugin as any).setup({ ...ctx, options: { provider: "opencode", ...options } })
+  await (plugin as any).setup({ ...ctx, options })
   const rpc = registeredRpc.find((r) => r.descriptor?.id === "jev-config")
   expect(rpc).toBeDefined()
   const decide = registeredTools.find((t) => t?.name === "decide")
@@ -309,18 +318,6 @@ describe("multi-provider /jev-models picker (fake host, no network)", () => {
     }
   })
 
-  test("the own prefix keeps a custom URL deployment", async () => {
-    const boot1 = await boot({ provider: "https://custom.test/v1" }, KEYS)
-    try {
-      const customPings = () => FETCHES.filter((f) => f.url === "https://custom.test/v1")
-      expect(await boot1.set({ sessionID: "ses_custom", model: "opencode/jev-c1" })).toEqual({ ok: true })
-      expect(customPings().length).toBeGreaterThan(0)
-      expect(customPings().at(-1)!.model).toBe("jev-c1")
-    } finally {
-      ;(stubFetch as any).restore()
-    }
-  })
-
   test("describe reports the pick it served", async () => {
     const boot1 = await boot({}, KEYS)
     try {
@@ -332,21 +329,33 @@ describe("multi-provider /jev-models picker (fake host, no network)", () => {
     }
   })
 
-  test("a provider without a credential never appears", async () => {
+  test("a provider without a credential is still listed, but cannot serve a judgment", async () => {
     const boot1 = await boot({}, { ...KEYS, TYPESAFE_API_KEY: undefined })
     try {
       const info = await boot1.describe({ sessionID: "ses_x" })
-      expect(info.models.map((m: any) => m.id)).toEqual(["opencode/jev-c1", "opencode-go/jev-1.14"])
+      expect(info.models.map((m: any) => m.id)).toContain("otherp/jev-h1")
+      await boot1.set({ sessionID: "ses_nocred", model: "otherp/jev-h1" })
+      let thrown = ""
+      try {
+        await boot1.decide.execute(
+          { summary: "probe", state: { probe: "state" }, questions: JUDGE_QUESTIONS },
+          { sessionID: "ses_nocred", signal: AbortSignal.timeout(10_000) },
+        )
+      } catch (err: any) {
+        thrown = String(err?.message ?? err)
+      }
+      expect(thrown).toContain("no credential")
     } finally {
       ;(stubFetch as any).restore()
     }
   })
 
-  test("a custom models option stays one flat list", async () => {
+  test("a custom models option adds flat refs without hiding configured providers", async () => {
     const boot1 = await boot({ models: ["jev-x"] }, KEYS)
     try {
       const info = await boot1.describe({ sessionID: "ses_x" })
-      expect(info.models).toEqual([{ id: "jev-x" }])
+      expect(info.models.map((m: any) => m.id)).toContain("jev-x")
+      expect(info.models.map((m: any) => m.id)).toContain("otherp/jev-h1")
     } finally {
       ;(stubFetch as any).restore()
     }

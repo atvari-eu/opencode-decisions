@@ -1,70 +1,69 @@
 # Provider & credentials
 
-The `provider` option selects the System One deployment judgments run against; it is resolved once at plugin start. Any model in the System One family works - `jev-1.13` and `jev-1.13-free` are the defaults the Console deployments offer.
+Judgments run on a System One deployment. Any model in the System One family works (`jev-1.13` and `jev-1.13-free` are the Console defaults). There is no `provider` plugin option any more: the model id carries the deployment.
 
-- **`"opencode"`** (default) - the Console pay-as-you-go deployment: `jev-1.13` (bills Console credits) and `jev-1.13-free` (zero-cost, OpenCode clients only). The endpoint comes from the models.dev decision catalog, with a baked fallback for boots where the catalog is unreachable.
-- **`"opencode-go"`** - the OpenCode Go subscription deployment; credentials via `OPENCODE_GO_API_KEY` and the legacy store's `"opencode-go"` entry.
-- **Any other id** registered in your OpenCode config - the endpoint is the provider's `settings.baseURL` joined with `/systemone` (appended unless already present). Change the provider config and the next plugin start follows it; there is no plugin option to keep in sync. Console-managed connection providers (`console-*`, added when you connect an integration) work the same way and need no key of their own - their proxied System One route authenticates with your Console login.
-- **An explicit URL** (`https://…`, or loopback `http://127.0.0.1/…`) points at the endpoint directly; keys pair via `TYPESAFE_API_KEY` only.
-- **`JEV_ENDPOINT`** overrides everything endpoint-related and skips the provider registry.
-
-Decision models follow the host's provider allowlist too. When OpenCode's config sets `enabled_providers` (or a `provider.use` policy disables a provider), only providers the host still serves can supply judgment models: their rows disappear from `/jev-models`, pins to their decision models fail closed, and a `provider` option naming a denied provider cannot resolve an endpoint. The gate comes from the same provider registry the host trims, so a registry that is empty or lacks the per-provider `activation` field decides nothing (fail open); `JEV_ENDPOINT` and explicit URL deployments skip the registry and are unaffected.
-
-Example: point jev at an inference provider you already registered for chat, so judged calls run on the same deployment:
+- **Full refs** (`<provider>/<id>`) are resolved through the live OpenCode provider registry. A provider declared in `opencode.json(c)` supplies `settings.baseURL`; the plugin joins it with `/systemone` (appended unless already present) and uses the models whose `type` is `decision`. Custom local deployments work this way with no plugin option to keep in sync:
 
 ```jsonc
 {
+  "$schema": "https://opencode.ai/config.json",
   "providers": {
-    "acme": {
-      "name": "Acme",
+    "local": {
+      "name": "Local",
       "package": "@opencode/ai/providers/openai-compatible",
-      "settings": { "baseURL": "https://api.acme.dev/inference/v1" },
-      "models": { "acme-ai/decider-v1.2": { "name": "decider-v1.2" } }
+      "settings": { "baseURL": "http://127.0.0.1:8080/v1" },
+      "models": {
+        "Laya-421M": { "name": "Laya 421M", "type": "decision" },
+        "Kev-4B": { "name": "Kev 4B", "type": "decision" }
+      }
     }
   },
   "plugins": [
     {
       "package": "github:atvari-eu/opencode-decisions",
-      "options": { "provider": "acme", "model": "acme-ai/decider-v1.2" }
+      "options": { "model": "local/Laya-421M" }
     }
   ]
 }
 ```
 
-Model discovery: the picker's candidates come from models.dev's decision catalog; an unreachable catalog falls back to a mirrored snapshot, then to the Console models. A `"models"` plugin option replaces them outright for custom deployments, and every pick is ping-verified before it sticks.
+Decision models are discovered from the provider registry and the models.dev `type=decision` catalog; a config change is picked up on the next registry read (the picker and each judged call re-read it). A provider with no resolvable credential is still listed, but its judged calls fail closed. `type: "decision"` also keeps a decision-only model out of OpenCode's own `/models` chat picker.
 
-Anything else is a fault: an unregistered provider, unreachable endpoint, or unverifiable model fails all judged features closed with the deployment's own diagnostic - never a silently guessed endpoint, never a fallback to another provider.
+- **`opencode`** and **`opencode-go`** are the built-in Console profiles. Their System One route comes from the decision catalog (baked product route as last resort), not from the chat `baseURL`.
+- **`JEV_ENDPOINT`** overrides every ref and skips the provider registry and CLI credential store. Use it for a direct endpoint; the full ref is sent verbatim as the model id.
+- **Bare ids** judge on the default Console deployment.
+
+Anything else is a fault: an unregistered provider id, unreachable endpoint, or unverifiable model fails all judged features closed with the deployment's own diagnostic, never a silently guessed endpoint and never a fallback to another provider.
 
 ## Judgment model fallbacks
 
-`fallbacks` is an ordered list of model ids tried when a judged call fails with a retryable error. Every entry runs on the same deployment and credential chain:
+`fallbacks` is an ordered list of model ids tried when a judged call fails with a retryable error. Every entry runs on the deployment its ref resolves to:
 
 ```jsonc
-{ "options": { "model": "jev-1.13-free", "fallbacks": ["jev-1.13"] } }
+{ "options": { "model": "jev-1.13-free", "fallbacks": ["opencode-go/jev-1.14"] } }
 ```
 
-- The chain is the effective primary - a `/jev-models` session pin, else `model` / `JEV_MODEL` / the baked default - followed by the fallbacks, trimmed and de-duplicated in order.
-- Each fallback is ping-verified at startup and skipped when it does not answer, so a dead primary does not cost a failed judged call on every turn. A credential, gate, no-endpoint, or transport-level outage fault on the primary is deployment-wide and skips those pings (an endpoint that refuses connections or fails DNS answers for no model; a blackholed network still times out per member); a 5xx outage or a slow-model timeout stays per-model, so a healthy fallback can still be found. A model that fails retryably during a judged call is demoted for the configured cooldown for the same reason.
+- The chain is the effective primary (a `/jev-models` session pin, else `model` / `JEV_MODEL` / the baked default) followed by the fallbacks, trimmed and de-duplicated in order.
+- Each fallback is ping-verified at startup and skipped when it does not answer. A credential, gate, no-endpoint, or transport-level outage fault on the primary is deployment-wide and skips those pings; a 5xx outage or a slow-model timeout stays per-model. A model that fails retryably during a judged call is demoted for the configured cooldown.
 - `fallbackCooldownMs` sets that demotion window in milliseconds: default `3600000` (1 h), `0` retries the failed model on the next judged call, and values above `86400000` are clamped to 24 h. Invalid values keep the default. The cooldown is in-memory and resets on reload/restart.
-- Only retryable failures advance: 402 (funds, where a free model may still answer), 408/425/429, 5xx/outage, and network or timeout errors. 401 credential rejection, 403 gate, unknown-model diagnostics, and caller aborts surface immediately - another model on the same deployment cannot fix them.
-- When a fallback answers, one warning per session and model pair names it, delivered through the `jev-config` event surface (hosts without it see the console log only). If the whole chain fails, the primary's diagnostic surfaces, preserving the single-model fail-closed behavior (a demoted primary's own failure is kept for this).
+- Only retryable failures advance: 402, 408/425/429, 5xx/outage, and network or timeout errors. 401 credential rejection, 403 gate, unknown-model diagnostics, and caller aborts surface immediately.
+- When a fallback answers, one warning per session and model pair names it, delivered through the `jev-config` event surface (hosts without it see the console log only). If the whole chain fails, the primary's diagnostic surfaces.
 - `fallbackNotify` (default `true`) controls that warning. Set it to `false` to silence only the "using fallback" notice; the console log and chain-exhausted error toasts remain, and `/jev-status` names the serving model.
 - `/jev-models` still pins the session's primary; the configured fallbacks remain behind it.
 
 ## Credentials
 
-Resolved once per plugin start (the key is never logged or persisted):
+Resolved per deployment from the provider id (the key is never logged or persisted):
 
-1. **Env** - `TYPESAFE_API_KEY` / `OPENCODE_API_KEY` (Console deployments) or `OPENCODE_GO_API_KEY` (opencode-go); `TYPESAFE_API_KEY` for host-registered providers. It must pair with whatever endpoint is resolved.
-2. **The OpenCode CLI credential store** - an API key or the active OAuth session. Console deployments read the `opencode` integration; host-registered providers read their own integration (`opencode auth login <provider-id>`). Re-read once when the endpoint rejects a cached key as expired/revoked/invalid. Skipped while `JEV_ENDPOINT` is set.
+1. **Env** - `TYPESAFE_API_KEY` (configured provider ids and explicit endpoints), `OPENCODE_API_KEY` (Console), `OPENCODE_GO_API_KEY` (opencode-go).
+2. **The OpenCode CLI credential store** - an API key or active OAuth session; Console profiles read the single `opencode` integration, configured provider ids read their own integration (`opencode auth login <provider-id>`). Re-read once when the endpoint rejects a cached key as expired/revoked/invalid. Skipped while `JEV_ENDPOINT` is set.
 3. **The legacy auth store** (`~/.local/share/opencode/auth.json`) - V1 installs and hand-planted keys; the V2 CLI no longer updates it.
 
-- `JEV_MODEL` sets the default judgment model (`opencode/jev-1.13-free`); the plugin's `model` option wins over the env, the env over the default. `fallbacks` extends that default into an ordered chain (above).
-
-A missing key or failed call never produces a "successful" judgment: screen marks `unavailable`, tools throw. Endpoint diagnostics surface as themselves: 401 = credential rejection (expired key or wrong deployment), 402 = lack of funds, 403 = pairing or free-tier gate. The `fallbacks` chain never changes the endpoint or credentials; it only tries another model on the same deployment. There is no fallback chain between deployments.
+- `JEV_MODEL` sets the default judgment model (`opencode/jev-1.13-free`); the plugin's `model` option wins over the env, the env over the default. `fallbacks` extends that default into an ordered chain.
+- A missing key or failed call never produces a "successful" judgment: screen marks `unavailable`, tools throw. Endpoint diagnostics surface as themselves: 401 = credential rejection, 402 = lack of funds, 403 = pairing or free-tier gate. The `fallbacks` chain never changes credentials, and there is no fallback chain between deployments. A local server that needs no key still requires a non-empty `TYPESAFE_API_KEY` placeholder for judged calls.
 
 ## Deployment verification & errors
 
-The deployment is ping-checked once at plugin start; every fallback member is ping-checked too, and the chain is healthy while any member answers. A fault that leaves no usable member (unknown model, missing or wrong credential, outage) fails every judged feature closed until the plugin restarts with a working config; the primary's diagnostic is the one surfaced. A changed fault surfaces one `[jev-config-error]` toast per config change.
+The default deployment is ping-checked once at plugin start; each fallback member is ping-checked too, and the chain is healthy while any member answers. Picks in `/jev-models` are ping-verified with the same check, so a typo dies in the dialog rather than on the next judged call. A fault that leaves no usable member fails every judged feature closed until the plugin restarts with a working config; the primary's diagnostic is the one surfaced. A changed fault surfaces one `[jev-config-error]` toast per config change.
 
-Failed judged calls surface `[jev-error]` toasts (per-call rows on hosts without an event surface). Actionable classes keep a stable remedy title - missing credential, 401 key rejection (expired API keys get their own advice: create a new one in the provider's console, since `opencode auth login` cannot renew an API key), 402, 403, wrong model, free-tier restriction - while anything else shows the flattened failure text. The same title repeats at most once per 60 s per session: a surfaced row wakes a turn, and an idle probe failing on a dead credential must not re-trigger itself. Routing, effort, and local-tool screening failures surface the same way.
+Failed judged calls surface `[jev-error]` toasts (per-call rows on hosts without an event surface). Actionable classes keep a stable remedy title - missing credential, 401 key rejection, 402, 403, wrong model, free-tier restriction - while anything else shows the flattened failure text. The same title repeats at most once per 60 s per session. Routing, effort, and local-tool screening failures surface the same way.

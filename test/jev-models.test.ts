@@ -63,6 +63,12 @@ describe("normalizePickerModels", () => {
     list.push("x")
     expect(PICKER_DEFAULT_MODELS).not.toContain("x")
   })
+
+  test("offline defaults are provider-qualified refs", () => {
+    const defaults = normalizePickerModels(undefined)
+    expect(defaults).toEqual([...PICKER_DEFAULT_MODELS])
+    for (const id of defaults) expect(id).toMatch(/^opencode(?:-go)?\//)
+  })
 })
 
 describe("effectiveJevModel", () => {

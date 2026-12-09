@@ -951,64 +951,41 @@ Consequences:
 ## Provider resolution: registry-derived deployments, not baked tables
 
 Early support for non-Console System One deployments sketched a plugin-side
-profile table (per-provider endpoint + env names). Two operator-facing
-facts rejected it: endpoints configured once in `opencode.json(c)` should
-not be retyped into plugin options, and a config change (renamed provider,
-moved baseURL) must propagate without touching the plugin again - the
-plugin's job is judgment, not a second config of record.
+profile table and, later, a `provider` plugin option. Both were retired for
+the same reason: endpoints configured once in `opencode.json(c)` should not
+be retyped into plugin options, and a config change (renamed provider,
+moved baseURL) must propagate without touching the plugin again. The model
+id now carries the deployment as `<provider>/<id>`.
 
-The design now derives everything from live sources, in resolution order:
-`JEV_ENDPOINT` env (explicit override; skips the registry entirely), custom
-metric-less http(s) URLs (operator-typed endpoint; plain http only for
-loopback hosts, so a key cannot travel unencrypted over the open network by
-accident), host-registered ids resolved through the OpenCode provider
-registry read routes (`provider.get`/`provider.list` on the plugin's client
-context, feature-detected) onto `settings.baseURL`, then joined with the
-System One route suffix (`/systemone`, appended unless the base already
-ends in it) - with the models.dev decision catalog (below) filling registry
-gaps - and the Console profiles (`opencode`/`opencode-go`), resolved from
-the decision catalog's per-model System One base (the Console chat baseURL
-is verified live not to serve System One, so the host registry has nothing
-to read for them; the baked product route stays as the last resort for the
-rare boot where the catalog and its snapshot are both unavailable).
-The suffix is a documented convention of the System One interface, backed
-by two verified server-side sources (a direct provider host and a
-Console-managed connection proxy both expose `baseURL + /systemone`); a
-deployment that does not follow it is not guessed around - the init ping
-reports its own diagnostic and the plugin fails closed with the fault
-instead. The catalog-derived base composes with the same route suffix, and
-its result is ping-verified exactly like a registry-resolved one - the
-catalog names where System One answers, but only a live ping proves the
-deployment still serves the configured model.
+Resolution uses live sources only. `JEV_ENDPOINT` overrides every ref and
+skips the registry. Otherwise a ref's prefix is looked up in `DECISION_TARGETS`:
+the two Console profiles (`opencode`/`opencode-go`) come from the decision
+catalog and the Go models endpoint, while every other provider comes from
+the OpenCode provider registry (`provider.list`), which yields
+`settings.baseURL` joined with the documented `/systemone` suffix and the
+models typed `decision`. Custom local providers need no plugin option at
+all. Bare ids judge on the default Console route (catalog base, baked
+product route as last resort). The suffix is a documented convention of the
+System One interface; a deployment that does not follow it is not guessed
+around, the init ping reports its own diagnostic and judged calls fail
+closed. Every ref is ping-verified before a pick sticks.
 
-Both registry reads carry their own defenses, learned the hard way:
-`provider.get` takes `{ providerID }` on 2.0.x hosts but earlier builds took
-the raw string, so a rejection on one shape only means the shape is wrong -
-both are tried before falling through to `provider.list()` (an array, a map,
-or an outer `{ data }` wrapper; the shape-normalizing helpers stay pure in
-`logic.ts` so tests can pin them). And a lookup at plugin setup time can
-still miss a provider the host resolves fine seconds later: the config
-plugin (`opencode.config.provider`) registers locally configured
-`providers` entries during *its* setup pass, which runs after user plugin
-setup (observed on 2.0.32, verified with a boot-time probe: config providers
-were absent from `list()` at user-plugin setup, present at the first tool
-execute). An unresolved host id therefore re-checks the registry on judged
-calls - one `cachedJudge` retry, one shared inflight attempt, cheap local
-reads - and re-runs the deployment ping after a late resolve. Everything
-still fails closed when the id never appears: a judged feature inside that
-first window waits at most one extra ping (seconds), never switches
-endpoints, and a genuinely unregistered provider stays permanently failed.
+The registry read has to tolerate the host's shapes (`{ data }` wrapper,
+array, map, and the V2 `ProviderRecord.provider` nesting) and its boot lag:
+the config plugin registers locally configured providers during its own
+setup pass, which runs after user plugin setup. Targets are therefore
+re-read on picker and judged paths, not snapshotted at init. No network and
+no credential reads happen on that path; a provider with no resolvable
+credential is still offered in the picker and fails closed when judged.
 
-Credentials pair with the same sources: Console profiles keep the Console
-chain (env `TYPESAFE_API_KEY`/`OPENCODE_API_KEY`/`OPENCODE_GO_API_KEY` →
-the single `opencode` export integration → legacy `auth.json` entry);
-host-registered ids pair with their own integration (env
-`TYPESAFE_API_KEY` → their `opencode auth export` entry → their
-`auth.json` entry), because the CLI store lists every logged-in
-integration, not just the Console's; explicit URLs carry no id, so only
-the deployment-agnostic env key applies, and a Console key can never
-silently pair with a foreign endpoint. When `JEV_ENDPOINT` is set the CLI
-store is skipped for every chain (existing pairing rule).
+Credentials pair with the ref's provider id: Console profiles keep the
+Console chain (`TYPESAFE_API_KEY`/`OPENCODE_API_KEY`/`OPENCODE_GO_API_KEY`
+→ the single `opencode` export integration → legacy `auth.json` entry);
+configured ids pair with their own integration (`TYPESAFE_API_KEY` → their
+`opencode auth export` entry → their `auth.json` entry), because the CLI
+store lists every logged-in integration. `JEV_ENDPOINT` skips the CLI store
+for every chain. The routing allowlist still gates auto pools, but never
+filters decision models in `/jev-models`.
 
 ## Decision-model discovery: the models.dev catalog slice, not static lists
 
