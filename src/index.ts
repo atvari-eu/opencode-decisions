@@ -746,6 +746,23 @@ function withSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   })
 }
 
+/** Host errors carry their status on the error object or in the message, not
+ * in the `jev: <status> - detail` form our fallback and title classifiers read.
+ * Normalize that form without inventing a status for plain failures. */
+function hostErrorText(err: unknown): string {
+  const message = String((err as Error)?.message ?? err)
+  if (/^jev: /.test(message)) return message
+  const raw = (err as any)?.status ?? (err as any)?.cause?.status
+  const fromMessage = message.match(/\b([45]\d{2})\b/)
+  const status =
+    typeof raw === "number" && raw >= 400 && raw <= 599
+      ? raw
+      : fromMessage
+        ? Number(fromMessage[1])
+        : undefined
+  return status !== undefined ? `jev: ${status} - ${message}` : `jev: host - ${message}`
+}
+
 function disableHostDecisions(reason: string): void {
   if (!HOST_DECISIONS) return
   console.log(`[jev] decision API: host response incompatible (${reason}) - using the direct System One route`)
@@ -1059,12 +1076,12 @@ async function hostJudge(
       signal,
     )
   } catch (err) {
-    const message = String((err as Error)?.message ?? err)
+    const message = hostErrorText(err)
     if (/credentials are unavailable/i.test(message)) {
       throw new Error(`jev: no credential - ${message}`)
     }
     if (isHostShapeError(err)) throw new HostDecisionApiShapeError(message)
-    throw err
+    throw new Error(message)
   }
   if (signal?.aborted) throw new Error("jev: aborted")
   if (!result || !Array.isArray(result.answers)) {
