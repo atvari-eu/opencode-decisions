@@ -646,6 +646,9 @@ async function discoverHostDecisionModels(ctx: any, found: Map<string, DecisionT
  * described. No network, no credential reads, no endpoint guessing. */
 async function refreshDecisionTargets(ctx: any): Promise<void> {
   await discoverDecisionProviders(ctx, true)
+  // The picker uses the same allowlist as routing: config providers register
+  // after setup, so the gate must be re-read whenever candidates are listed.
+  await refreshHostProviderGate(ctx)
 }
 
 interface JudgeTarget {
@@ -783,9 +786,8 @@ function disableHostDecisions(reason: string): void {
 }
 
 /** The host's provider allowlist (`enabled_providers` / `provider.use`) used by
- * auto routing and its pools. Null means undecidable (fail open); an unreadable
- * refresh keeps the last decidable set. Decision-model refs are not filtered:
- * every configured provider's decision models are offered in /jev-models. */
+ * auto routing, its pools and the /jev-models picker. Null means undecidable
+ * (fail open); an unreadable refresh keeps the last decidable set. */
 const HOST_PROVIDER_GATE: { enabled: Set<string> | null } = { enabled: null }
 
 // Set once by the init deployment check: while a fault is present, every
@@ -2797,17 +2799,30 @@ export default Plugin.define({
         return prefix === "opencode" || DECISION_TARGETS.has(prefix)
       })
 
+    // A provider the host denies (enabled_providers / provider.use) is still
+    // in the model catalog but unusable in this session, so it is not offered
+    // in the picker either. An undecidable registry (no activation shape,
+    // empty, unreadable) fails open, as it does for routing. Bare refs ride
+    // the resolved deployment, i.e. the "opencode" provider.
+    const pickerProviderEnabled = (provider: string): boolean =>
+      !HOST_PROVIDER_GATE.enabled || HOST_PROVIDER_GATE.enabled.has(provider)
+    const pickerRefEnabled = (ref: string): boolean => {
+      const slash = ref.indexOf("/")
+      return pickerProviderEnabled(slash > 0 ? ref.slice(0, slash) : "opencode")
+    }
     const pickerRows = (): Array<{ id: string; group?: string; name?: string }> => [
       ...[...DECISION_TARGETS].flatMap(([provider, target]) =>
-        target.models.map((id) => ({
-          id: `${provider}/${id}`,
-          group: PICKER_PROVIDER_LABELS[provider] ?? target.name ?? provider,
-          ...(target.names?.[id] ? { name: target.names[id] } : {}),
-        })),
+        pickerProviderEnabled(provider)
+          ? target.models.map((id) => ({
+              id: `${provider}/${id}`,
+              group: PICKER_PROVIDER_LABELS[provider] ?? target.name ?? provider,
+              ...(target.names?.[id] ? { name: target.names[id] } : {}),
+            }))
+          : [],
       ),
-      ...normalizePickerModels(o.models, DECISION_TARGETS.size === 0 ? offlinePickerDefaults() : []).map((id) => ({
-        id,
-      })),
+      ...normalizePickerModels(o.models, DECISION_TARGETS.size === 0 ? offlinePickerDefaults() : [])
+        .filter(pickerRefEnabled)
+        .map((id) => ({ id })),
     ]
 
     const setModelPin = async (sessionID: string, modelID: string): Promise<JevSetResult> => {

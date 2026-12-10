@@ -1049,13 +1049,15 @@ provider registry before the catalog is consulted at all, and the late
 boot-resolution retry keeps that order.
 
 That registry is also the host's `enabled_providers` / `provider.use` policy
-surface, but the gate applies to chat routing only. Decision models are not
-filtered by it: a provider the session disables for chat still has its decision
-models offered in `/jev-models` and judged through its own ref, so a policy
-change cannot silently drop a pin or a configured judgment deployment. The
-registry is still re-read on picker and judged paths because config providers
+surface, and the gate applies to the `/jev-models` picker as well as chat
+routing: a provider the session does not serve is not offered in the picker,
+even though the model catalog may still list its rows. Bare picker refs count
+as the deployment's own `opencode` provider. As in routing, an undecidable
+registry (no `activation` shape, empty, or unreadable) fails open. The registry
+and the gate are re-read on picker and judged paths because config providers
 register after user-plugin setup, and a failed read keeps the targets already
-discovered rather than erasing a valid pin.
+discovered rather than erasing a valid pin. A pin that was already stored still
+judges through its own ref; the gate only decides what the picker lists.
 
 Fetch discipline: once per process at init with a 10s timeout, mirrored
 into plugin storage; a failed fetch serves the storage snapshot (any age,

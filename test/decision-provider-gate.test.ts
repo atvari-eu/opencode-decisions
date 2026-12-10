@@ -1,7 +1,9 @@
 // Runtime test: decision models are discovered from the OpenCode provider
-// registry, including custom providers, and are offered in /jev-models for
-// every configured provider. The host's enabled_providers allowlist applies to
-// auto routing only; it never hides a decision model from the picker.
+// registry, including custom providers, and are offered in /jev-models only
+// for providers the host still serves. The host's enabled_providers /
+// provider.use allowlist hides a denied provider's models from the picker,
+// while a registry without the activation shape decides nothing (fail open).
+// A pin made before the policy change still judges through its own ref.
 
 import { afterAll, describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
@@ -30,7 +32,7 @@ const REGISTRY = [
   {
     id: "local",
     name: "Local",
-    activation: "disabled",
+    activation: "enabled",
     settings: { baseURL: "http://127.0.0.1:8080/v1", apiKey: "local-key" },
     models: {
       "Laya-421M": { name: "Laya 421M", type: "decision" },
@@ -59,7 +61,7 @@ function stubFetch(): () => void {
   }
 }
 
-async function boot(options: Record<string, unknown> = {}) {
+async function boot(options: Record<string, unknown> = {}, registry: unknown = REGISTRY) {
   const home = mkdtempSync(join(tmpdir(), "jev-decision-discovery-"))
   SCRATCH.push(home)
   pinEnv({
@@ -92,7 +94,7 @@ async function boot(options: Record<string, unknown> = {}) {
     },
     tool: { transform: toolTransform, hook: async () => () => undefined },
     model: { transform: transformNs, list: async () => ({ data: [] }), get: async () => null },
-    provider: { transform: transformNs, get: async () => null, list: async () => ({ data: REGISTRY }) },
+    provider: { transform: transformNs, get: async () => null, list: async () => ({ data: registry }) },
     session: {
       hook: async () => () => undefined,
       get: async () => undefined,
@@ -124,7 +126,7 @@ async function boot(options: Record<string, unknown> = {}) {
 }
 
 describe("configured decision providers (fake host, no network)", () => {
-  test("every configured provider's decision models are offered, regardless of activation", async () => {
+  test("every served provider's decision models are offered", async () => {
     const restore = stubFetch()
     try {
       const host = await boot()
@@ -137,7 +139,30 @@ describe("configured decision providers (fake host, no network)", () => {
     }
   })
 
-  test("a local full-id pin judges on the derived System One route", async () => {
+  test("a provider the host denies is hidden from the picker", async () => {
+    const restore = stubFetch()
+    try {
+      const host = await boot({}, [{ ...REGISTRY[0], activation: "disabled" }])
+      const info = await host.describe({ sessionID: "ses_x" })
+      expect(info.models).toEqual([])
+    } finally {
+      restore()
+    }
+  })
+
+  test("a registry without the activation shape fails open", async () => {
+    const restore = stubFetch()
+    try {
+      const { activation: _activation, ...entry } = REGISTRY[0] as Record<string, unknown>
+      const host = await boot({}, [entry])
+      const info = await host.describe({ sessionID: "ses_x" })
+      expect(info.models.map((m: any) => m.id)).toContain("local/Laya-421M")
+    } finally {
+      restore()
+    }
+  })
+
+  test("a local full-id pin still judges on the derived System One route", async () => {
     const restore = stubFetch()
     try {
       const host = await boot()
