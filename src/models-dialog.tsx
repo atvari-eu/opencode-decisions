@@ -77,9 +77,9 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
     const recent = (): readonly string[] => props.recentStore[0]?.ids ?? []
     const rows = () => pickerRows(props.models, favorites(), recent(), props.current, query())
     const searching = () => query().trim() !== ""
-    // The built-in list centers the row on keyboard moves and keeps it
-    // merely visible on mouse moves.
-    let centerScroll = false
+    // The built-in list centers the current row when it opens and on keyboard
+    // moves, and keeps rows merely visible on mouse moves.
+    let centerScroll = true
     const centerNextScroll = (): void => {
       centerScroll = true
     }
@@ -95,30 +95,46 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
     }
 
     let scroll: any
-    const rowRefs = new Map<string, any>()
-    createEffect(() => {
-      // rows() is read so reorders (a ctrl+f toggle moves the highlighted
-      // model between sections) also scroll the active row into view.
+    // The row's position in the list, headers and separators included, is the
+    // built-in list's `tops[selected]`. A renderable's `y` is not that position
+    // once the box is clipped, so use the row index. The current scroll offset
+    // is `scrollTop`, not the box's own `y`.
+    const followActive = (): void => {
+      if (!scroll) return
       const currentRows = rows()
       const id = active()
       const index = currentRows.findIndex((row) => row.kind === "model" && row.id === id)
-      const row = id && index >= 0 ? rowRefs.get(id) : undefined
-      if (row && scroll) {
-        // Same viewport math as the built-in list: keep the highlighted row
-        // visible, using the older scrollBy/scrollTo surface the host uses.
-        const offset = row.y - scroll.y
-        if (centerScroll) {
-          centerScroll = false
-          scroll.scrollBy(offset - Math.floor(scroll.height / 2))
-          return
-        }
-        if (offset >= scroll.height) scroll.scrollBy(offset - scroll.height + 1)
-        if (offset < 0) {
-          scroll.scrollBy(offset)
-          const first = rows()[0]
-          if (first?.kind === "model" && first.id === active()) scroll.scrollTo(0)
-        }
+      if (index < 0) {
+        centerScroll = false
+        return
       }
+      // Before the first layout the box has no height; the built-in defers a
+      // scroll to the next layout for the same reason.
+      const height = scroll.height
+      if (!height) {
+        scroll.afterLayout?.(() => followActive())
+        return
+      }
+      const offset = index - (scroll.scrollTop ?? 0)
+      if (centerScroll) {
+        centerScroll = false
+        scroll.scrollBy(offset - Math.floor(height / 2))
+        return
+      }
+      if (offset >= height) scroll.scrollBy(offset - height + 1)
+      if (offset < 0) {
+        scroll.scrollBy(offset)
+        const first = currentRows[0]
+        if (first?.kind === "model" && first.id === id) scroll.scrollTo(0)
+      }
+    }
+    createEffect(() => {
+      // rows() and active() are read by followActive, so reorders (a ctrl+f
+      // toggle moves a model between sections) also scroll it into view.
+      followActive()
+      // Filtering can change the list's max height; like the built-in's
+      // scroll-after-layout, re-check once the new height is applied.
+      scroll?.afterLayout?.(() => followActive())
     })
 
     const toggleFavorite = (): void => {
@@ -268,10 +284,6 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
               const isActive = row.id === active()
               return (
                 <box
-                  ref={(node: any) => {
-                    if (node) rowRefs.set(row.id, node)
-                    else rowRefs.delete(row.id)
-                  }}
                   flexDirection="row"
                   width="100%"
                   flexShrink={0}
