@@ -211,7 +211,7 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
     const [connectHover, setConnectHover] = createSignal(false)
 
     return (
-      <box flexDirection="column" width="100%" paddingTop={1} paddingLeft={3} paddingRight={3} paddingBottom={1}>
+      <box flexDirection="column" width="100%" paddingLeft={3} paddingRight={3} paddingBottom={1}>
         <box flexShrink={0} flexDirection="row" marginBottom={1} paddingLeft={1}>
           <input
             focused
@@ -348,6 +348,9 @@ export function showModelsDialog(context: any, props: ModelsDialogProps): Promis
           marginTop={1}
           marginLeft={-3}
           marginRight={-3}
+          // The raised band sits flush with the dialog's bottom: cancel the
+          // outer box's one-row bottom padding instead of leaving a gap.
+          marginBottom={-1}
           paddingLeft={2}
           paddingRight={2}
           paddingTop={1}
