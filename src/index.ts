@@ -135,6 +135,7 @@ import {
   selectRunnableChain,
   shouldNotifyFallback,
   enabledProvidersOf,
+  modelListProviders,
   emergencyRealModel,
   entryExitPin,
   pinOwnPick,
@@ -567,14 +568,9 @@ async function discoverDecisionProviders(ctx: any, quiet = false): Promise<void>
   // Configured providers take precedence for their own ids: settings.baseURL
   // is the deployment of record. The Console profiles keep their product
   // routes, since their configured baseURL is the chat endpoint.
-  let registry: unknown
-  let registryOk = false
-  try {
-    registry = await (ctx as any)?.provider?.list?.()
-    registryOk = true
-  } catch {
-    registry = undefined
-  }
+  const registryRead = await hostCatalogRead(ctx, "provider")
+  const registry = registryRead.value
+  const registryOk = registryRead.ok
   for (const target of decisionProvidersFromRegistry(registry, process.env)) {
     if (target.id === "opencode" || target.id === "opencode-go") continue
     found.set(target.id, {
@@ -611,8 +607,10 @@ async function discoverDecisionProviders(ctx: any, quiet = false): Promise<void>
  * the other sources; no network or credentials are involved here. */
 async function discoverHostDecisionModels(ctx: any, found: Map<string, DecisionTarget>): Promise<boolean> {
   if (!HOST_DECISIONS) return false
+  const read = await hostCatalogRead(ctx, "model", { types: ["decision"] })
+  if (!read.ok) return false
   try {
-    const listed = await (ctx as any)?.model?.list?.({ types: ["decision"] })
+    const listed = read.value
     const rows = Array.isArray(listed?.data) ? listed.data : Array.isArray(listed) ? listed : []
     for (const row of rows) {
       if (!row || typeof row.providerID !== "string" || typeof row.id !== "string") continue
@@ -789,6 +787,7 @@ function disableHostDecisions(reason: string): void {
  * auto routing, its pools and the /jev-models picker. Null means undecidable
  * (fail open); an unreadable refresh keeps the last decidable set. */
 const HOST_PROVIDER_GATE: { enabled: Set<string> | null } = { enabled: null }
+let GATE_DIAGNOSTIC_LOGGED = false
 
 // Set once by the init deployment check: while a fault is present, every
 // judged call fails closed with this fault's per-call wording (no network).
@@ -1197,16 +1196,94 @@ function deployHost(endpoint: string): string {
   }
 }
 
-/** Re-read the host's provider allowlist for auto routing and its pools. An
- * empty registry, one without the V2 `activation` shape, or a failed read
- * decides nothing; the last decidable set survives a failed read. */
-async function refreshHostProviderGate(ctx: any): Promise<void> {
+/** Reads a host catalog at this plugin's location when the host accepts a
+ * location, falling back to the unscoped read. Catalogs are per project, so an
+ * unscoped read can miss a config that denies providers in the current one. */
+interface CatalogRead {
+  /** The read answered, as opposed to throwing; an absent API also answers. */
+  readonly ok: boolean
+  /** Whether the value came from a location-scoped read. */
+  readonly scoped: boolean
+  readonly value: any
+}
+
+/** True when the error says the request shape was rejected, not that the
+ * read itself failed. Only a shape rejection justifies an unscoped retry. */
+function locationShapeRejected(err: unknown): boolean {
+  const message = String((err as Error)?.message ?? err)
+  return /schema|expected|unrecognized|unsupported|unknown field|invalid input|validation/i.test(message)
+}
+
+async function hostCatalogRead(
+  ctx: any,
+  domain: "provider" | "model",
+  input: Record<string, unknown> = {},
+): Promise<CatalogRead> {
+  const api = (ctx as any)?.[domain]
+  if (typeof api?.list !== "function") return { ok: true, scoped: false, value: undefined }
+  // The client API takes a public location ref (directory only), not the full
+  // Location.Info the plugin context carries.
+  const directory = ctx?.location?.directory
+  if (typeof directory === "string") {
+    try {
+      return { ok: true, scoped: true, value: await api.list({ ...input, location: { directory } }) }
+    } catch (err) {
+      if (!locationShapeRejected(err)) return { ok: false, scoped: false, value: undefined }
+    }
+  }
   try {
-    const registry = await (ctx as any).provider?.list?.()
-    const enabled = enabledProvidersOf(registry)
-    if (enabled) HOST_PROVIDER_GATE.enabled = enabled
-    PROVIDER_CANONICAL = providerCanonicalMap(registry)
-  } catch {}
+    return { ok: true, scoped: false, value: await api.list(input) }
+  } catch {
+    return { ok: false, scoped: false, value: undefined }
+  }
+}
+
+async function hostCatalogList(
+  ctx: any,
+  domain: "provider" | "model",
+  input: Record<string, unknown> = {},
+): Promise<any> {
+  return (await hostCatalogRead(ctx, domain, input)).value
+}
+
+/** Re-read the host's provider allowlist for auto routing, its pools and the
+ * picker. The location-scoped provider registry is authoritative; the model
+ * catalog (all model types, including decision-only providers) can only narrow
+ * it when it decides.
+ * An undecidable registry fails open, and the last decidable set survives a
+ * failed read. */
+async function refreshHostProviderGate(ctx: any): Promise<void> {
+  const registryRead = await hostCatalogRead(ctx, "provider")
+  // model.list defaults to chat only; include decision models so a provider
+  // with only decision models is not mistaken for a denied one.
+  const catalogRead = await hostCatalogRead(ctx, "model", { types: ["chat", "decision", "image"] })
+  // A failed registry read keeps the last decidable set. A failed catalog read
+  // is different: the authoritative registry still decides on its own.
+  if (!registryRead.ok) return
+  const fromRegistry = enabledProvidersOf(registryRead.value)
+  // The registry is authoritative: when it decides, the catalog can only
+  // narrow it, never widen it. An undecidable registry fails open instead of
+  // letting an unfiltered catalog decide. Never mix scopes in that narrowing.
+  const fromCatalog =
+    catalogRead.ok && catalogRead.scoped === registryRead.scoped
+      ? modelListProviders(catalogRead.value)
+      : undefined
+  if (fromRegistry) {
+    HOST_PROVIDER_GATE.enabled = fromCatalog
+      ? new Set([...fromRegistry].filter((id) => fromCatalog.has(id)))
+      : fromRegistry
+  }
+  PROVIDER_CANONICAL = providerCanonicalMap(registryRead.value)
+  if (!GATE_DIAGNOSTIC_LOGGED) {
+    GATE_DIAGNOSTIC_LOGGED = true
+    const enabled = HOST_PROVIDER_GATE.enabled
+    console.log(
+      `[jev] gate: ${enabled ? [...enabled].join(", ") || "none" : "undecidable"} ` +
+        `(registry ${registryRead.scoped ? "scoped" : "unscoped"}, catalog ${
+          !catalogRead.ok ? "failed" : catalogRead.scoped ? "scoped" : "unscoped"
+        })`,
+    )
+  }
 }
 
 // Decision-model discovery (models.dev catalog slice at type=decision):
@@ -2127,6 +2204,7 @@ export default Plugin.define({
     // A fresh host starts undecidable; a previous setup's allowlist must not
     // deny its providers before the first registry read.
     HOST_PROVIDER_GATE.enabled = null
+    PROVIDER_CANONICAL = new Map()
     const generateApi = (ctx as any)?.experimental?.generate
     HOST_DECISIONS =
       typeof generateApi?.decisions === "function" ? (input: any) => generateApi.decisions(input) : undefined
@@ -2660,10 +2738,8 @@ export default Plugin.define({
       sessionID?: string,
       longContext = false,
     ): Promise<{ reply: JevReply; cached: boolean }> {
-      // Routing may be disabled, so its prompt-time refresh is not guaranteed;
-      // judged calls re-read the gate. Decision targets are re-read too, since
-      // config providers can register after this plugin's setup pass.
-      await refreshHostProviderGate(ctx)
+      // Decision targets are re-read here (and with them the provider gate),
+      // since config providers can register after this plugin's setup pass.
       await refreshDecisionTargets(ctx)
       // The chain is the effective primary (a session pin wins over the
       // options/env/default) followed by the configured fallbacks. Every
@@ -3307,7 +3383,7 @@ export default Plugin.define({
         HOST_PROVIDER_GATE.enabled ? HOST_PROVIDER_GATE.enabled.has(providerID) : true
       const refreshListIndex = async (): Promise<void> => {
         try {
-          const listed: any = await (ctx as any).model?.list?.()
+          const listed: any = await hostCatalogList(ctx, "model", { types: ["chat"] })
           const data: any[] = Array.isArray(listed) ? listed : (listed?.data ?? [])
           listIndex.map = new Map(data.map((m: any) => [`${m.providerID}/${m.id}`, m]))
           listIndex.at = Date.now()

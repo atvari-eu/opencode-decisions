@@ -3077,6 +3077,22 @@ export function enabledProvidersOf(registry: unknown): Set<string> | undefined {
   return out
 }
 
+/** The provider ids present in a host model catalog, or undefined when the
+ * catalog cannot decide (unreadable, empty, or missing provider ids). Callers
+ * pass all model types: a catalog that omits decision models would
+ * mistake a decision-only provider for a denied one. The catalog is only a
+ * narrowing signal; the provider registry remains the authoritative gate. */
+export function modelListProviders(list: unknown): Set<string> | undefined {
+  const entries = (list as any)?.data ?? list
+  if (!Array.isArray(entries)) return undefined
+  const out = new Set<string>()
+  for (const entry of entries) {
+    const id = entry?.providerID ?? entry?.provider?.id
+    if (typeof id === "string" && id !== "") out.add(id)
+  }
+  return out.size > 0 ? out : undefined
+}
+
 /** The `canonical` hint of user-configured providers from the host registry.
  * A provider declaring `canonical: "deepseek"` inherits that catalog's model
  * identities, so its models can be matched to the same public statistics even

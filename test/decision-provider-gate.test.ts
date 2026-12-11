@@ -10,6 +10,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import plugin from "../src/index"
+import { modelListProviders } from "../src/logic"
 
 const FETCHES: Array<{ url: string; model: unknown }> = []
 const PINNED_ENV: string[] = []
@@ -61,7 +62,11 @@ function stubFetch(): () => void {
   }
 }
 
-async function boot(options: Record<string, unknown> = {}, registry: unknown = REGISTRY) {
+async function boot(
+  options: Record<string, unknown> = {},
+  registry: unknown = REGISTRY,
+  modelList: unknown = { data: [] },
+) {
   const home = mkdtempSync(join(tmpdir(), "jev-decision-discovery-"))
   SCRATCH.push(home)
   pinEnv({
@@ -72,6 +77,8 @@ async function boot(options: Record<string, unknown> = {}, registry: unknown = R
   const storage = new Map<string, any>()
   const registeredTools: any[] = []
   const registeredRpc: Array<{ descriptor: any; methods: any }> = []
+  const catalogCalls: any[] = []
+  const providerCalls: any[] = []
   const noop = () => undefined
   const transformNs = async (fn: any) => {
     await fn({ namespace: noop, add: noop, remove: noop, set: noop, update: noop })
@@ -92,9 +99,24 @@ async function boot(options: Record<string, unknown> = {}, registry: unknown = R
         return {}
       },
     },
+    location: { directory: "/tmp/jev-decision-discovery", workspaceID: "ws_test" },
     tool: { transform: toolTransform, hook: async () => () => undefined },
-    model: { transform: transformNs, list: async () => ({ data: [] }), get: async () => null },
-    provider: { transform: transformNs, get: async () => null, list: async () => ({ data: registry }) },
+    model: {
+      transform: transformNs,
+      list: async (input: any) => {
+        catalogCalls.push(input)
+        return typeof modelList === "function" ? modelList(input) : modelList
+      },
+      get: async () => null,
+    },
+    provider: {
+      transform: transformNs,
+      get: async () => null,
+      list: async (input: any) => {
+        providerCalls.push(input)
+        return { data: typeof registry === "function" ? registry(input) : registry }
+      },
+    },
     session: {
       hook: async () => () => undefined,
       get: async () => undefined,
@@ -122,7 +144,7 @@ async function boot(options: Record<string, unknown> = {}, registry: unknown = R
   const decide = registeredTools.find((t) => t?.name === "decide")
   expect(rpc).toBeDefined()
   expect(decide).toBeDefined()
-  return { describe: rpc!.methods.describe, set: rpc!.methods.set, decide, storage }
+  return { describe: rpc!.methods.describe, set: rpc!.methods.set, decide, storage, catalogCalls, providerCalls }
 }
 
 describe("configured decision providers (fake host, no network)", () => {
@@ -145,6 +167,91 @@ describe("configured decision providers (fake host, no network)", () => {
       const host = await boot({}, [{ ...REGISTRY[0], activation: "disabled" }])
       const info = await host.describe({ sessionID: "ses_x" })
       expect(info.models).toEqual([])
+    } finally {
+      restore()
+    }
+  })
+
+  test("a provider missing from the model catalog is hidden even if the registry lists it", async () => {
+    const restore = stubFetch()
+    try {
+      const other = {
+        id: "other",
+        name: "Other",
+        activation: "enabled",
+        settings: { baseURL: "http://127.0.0.1:8081/v1" },
+        models: { "Other-Model": { name: "Other Model", type: "decision" } },
+      }
+      const host = await boot(
+        {},
+        [REGISTRY[0], other],
+        { data: [{ providerID: "local", id: "Laya-421M", type: "decision" }] },
+      )
+      const info = await host.describe({ sessionID: "ses_x" })
+      expect(info.models.map((m: any) => m.id)).toContain("local/Laya-421M")
+      expect(info.models.map((m: any) => m.id)).not.toContain("other/Other-Model")
+    } finally {
+      restore()
+    }
+  })
+
+  test("a decision-only provider stays visible when the catalog lists decision models", async () => {
+    const restore = stubFetch()
+    try {
+      const other = {
+        id: "other",
+        name: "Other",
+        activation: "enabled",
+        settings: { baseURL: "http://127.0.0.1:8081/v1" },
+        models: { "Other-Model": { name: "Other Model", type: "decision" } },
+      }
+      const host = await boot({}, [REGISTRY[0], other], (input: any) => ({
+        data: [
+          { providerID: "local", id: "Laya-421M", type: "chat" },
+          ...((input?.types ?? []).includes("decision")
+            ? [{ providerID: "other", id: "Other-Model", type: "decision" }]
+            : []),
+        ],
+      }))
+      const info = await host.describe({ sessionID: "ses_x" })
+      expect(info.models.map((m: any) => m.id)).toContain("other/Other-Model")
+    } finally {
+      restore()
+    }
+  })
+
+  test("catalog reads are scoped to the plugin location and include decision models", async () => {
+    const restore = stubFetch()
+    try {
+      const host = await boot()
+      await host.describe({ sessionID: "ses_x" })
+      expect(host.providerCalls.every((c: any) => c?.location?.directory === "/tmp/jev-decision-discovery")).toBe(true)
+      const gateCall = host.catalogCalls.find((c: any) => (c?.types ?? []).includes("decision"))
+      expect(gateCall?.location?.directory).toBe("/tmp/jev-decision-discovery")
+    } finally {
+      restore()
+    }
+  })
+
+  test("modelListProviders reads envelopes, arrays and provider ids", () => {
+    expect([...modelListProviders({ data: [{ providerID: "a" }] })!]).toEqual(["a"])
+    expect([...modelListProviders([{ provider: { id: "b" } }])!]).toEqual(["b"])
+    expect(modelListProviders({ data: [] })).toBeUndefined()
+  })
+
+  test("a failed model catalog read keeps the last gate", async () => {
+    const restore = stubFetch()
+    try {
+      let fail = false
+      const host = await boot({}, REGISTRY, () => {
+        if (fail) throw new Error("model catalog unavailable")
+        return { data: [{ providerID: "local", id: "Laya-421M", type: "chat" }] }
+      })
+      const first = await host.describe({ sessionID: "ses_x" })
+      expect(first.models.map((m: any) => m.id)).toContain("local/Laya-421M")
+      fail = true
+      const second = await host.describe({ sessionID: "ses_x" })
+      expect(second.models.map((m: any) => m.id)).toContain("local/Laya-421M")
     } finally {
       restore()
     }

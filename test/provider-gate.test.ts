@@ -154,7 +154,9 @@ describe("routing respects the host's enabled providers", () => {
   test("a provider the registry denies is dropped even though the catalog lists its models", async () => {
     // enabled_providers: ["local"] removes every other provider from the
     // registry; the model catalog still lists the opencode rows.
-    const host = await setup(makeHost())
+    const host = await setup(
+      makeHost({ modelList: [modelRow("opencode", "cheap", 1), modelRow("local", "local-model", 2)] }),
+    )
     await host.firePrompt("fix the failing test")
     expect(host.calls.length).toBe(0)
   })
@@ -166,6 +168,23 @@ describe("routing respects the host's enabled providers", () => {
           { id: "opencode", activation: "disabled" },
           { id: "local", activation: "enabled" },
         ],
+        modelList: [modelRow("opencode", "cheap", 1), modelRow("local", "local-model", 2)],
+      }),
+    )
+    await host.firePrompt("fix the failing test")
+    expect(host.calls.length).toBe(0)
+  })
+
+  test("a provider the catalog omits is dropped even when the registry enables it", async () => {
+    // Registry is a superset: both providers are enabled. The catalog only
+    // lists local, so the gate must still drop the opencode candidate.
+    const host = await setup(
+      makeHost({
+        providerList: [
+          { id: "opencode", activation: "enabled" },
+          { id: "local", activation: "enabled" },
+        ],
+        modelList: [modelRow("local", "cheap", 1)],
       }),
     )
     await host.firePrompt("fix the failing test")

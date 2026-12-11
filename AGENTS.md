@@ -191,10 +191,12 @@ them here.
   `settings.baseURL` + `/systemone` suffix), and bare ids use the Console
   System One route. Decision models are the registry models typed `decision`,
   including custom providers; `/jev-models` offers only providers the host's
-  `enabled_providers` / `provider.use` policy still serves (bare refs count as
-  `opencode`), while an undecidable registry fails open. Discovery and the gate
-  are re-read on picker/judged paths because config providers register after
-  user plugin setup. Credential chains derive from the ref's provider id:
+  `enabled_providers` / `provider.use` policy still serves in the
+  location-scoped provider registry; a decidable model catalog (all model
+  types) can only narrow that set (bare refs count as `opencode`),
+  while an undecidable registry fails open. Discovery and the gate are re-read
+  on picker/judged paths because config providers register after user plugin
+  setup. Credential chains derive from the ref's provider id:
   the registry-passed `settings.apiKey` (`{env:VAR}` templates resolved)
   outranks the CLI store (integration "opencode" for Console, the
   provider's own integration e.g. from `opencode auth login` for configured

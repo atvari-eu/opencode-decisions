@@ -991,8 +991,8 @@ entry); configured ids pair with their own integration (their
 `opencode auth export` entry → their `auth.json` entry), because the CLI
 store lists every logged-in integration. The registry passes the provider's
 own `settings.apiKey` (`{env:VAR}` templates resolved) and it outranks the
-shared stores. The routing allowlist still gates
-auto pools, but never filters decision models in `/jev-models`.
+shared stores. The same provider allowlist gates auto pools and the decision
+models offered in `/jev-models`; see "Provider resolution" below.
 
 ## Host decision API: one judge for every decision protocol
 
@@ -1050,14 +1050,17 @@ boot-resolution retry keeps that order.
 
 That registry is also the host's `enabled_providers` / `provider.use` policy
 surface, and the gate applies to the `/jev-models` picker as well as chat
-routing: a provider the session does not serve is not offered in the picker,
-even though the model catalog may still list its rows. Bare picker refs count
-as the deployment's own `opencode` provider. As in routing, an undecidable
-registry (no `activation` shape, empty, or unreadable) fails open. The registry
-and the gate are re-read on picker and judged paths because config providers
-register after user-plugin setup, and a failed read keeps the targets already
-discovered rather than erasing a valid pin. A pin that was already stored still
-judges through its own ref; the gate only decides what the picker lists.
+routing: a provider the session does not serve is not offered in the picker.
+The provider registry is authoritative and is read at the plugin's location;
+a decidable model catalog of all types (so decision-only providers still
+count) can only narrow that set. Bare picker refs count as the
+deployment's own `opencode` provider. An undecidable registry (no `activation`
+shape, empty, or unreadable) fails open, and a failed read keeps the last
+decidable set. Both are re-read on picker and judged paths
+because config providers register after user-plugin setup, and a failed read
+keeps the targets already discovered rather than erasing a valid pin. A pin
+that was already stored still judges through its own ref; the gate only
+decides what the picker lists.
 
 Fetch discipline: once per process at init with a 10s timeout, mirrored
 into plugin storage; a failed fetch serves the storage snapshot (any age,
