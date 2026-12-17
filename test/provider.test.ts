@@ -8,6 +8,7 @@ import {
   CONSOLE_SYSTEMONE,
   credentialChain,
   decisionProvidersFromRegistry,
+  registryProviderRoutes,
   deployFaultText,
   deploymentFingerprint,
   findRegistryProvider,
@@ -115,6 +116,59 @@ describe("decisionProvidersFromRegistry", () => {
           models: { m: { type: "decision" } },
         },
       ]),
+    ).toEqual([])
+  })
+})
+
+describe("registryProviderRoutes", () => {
+  test("keeps providers without a decision-typed models map and derives /systemone", () => {
+    process.env.DECISION_ROUTE_TEMPLATE_PROBE = "route-key"
+    try {
+      expect(
+        registryProviderRoutes(
+          {
+            data: [
+              {
+                id: "probe-local",
+                provider: {
+                  name: "Probe Local",
+                  settings: {
+                    baseURL: "http://127.0.0.1:8000/v1/",
+                    apiKey: "{env:DECISION_ROUTE_TEMPLATE_PROBE}",
+                  },
+                },
+              },
+              {
+                id: "chat-only",
+                settings: { baseURL: "http://127.0.0.1:8080/v1" },
+                models: { chat: { type: "chat" } },
+              },
+            ],
+          },
+          process.env,
+        ),
+      ).toEqual([
+        {
+          id: "probe-local",
+          endpoint: "http://127.0.0.1:8000/v1/systemone",
+          name: "Probe Local",
+          apiKey: "route-key",
+        },
+        { id: "chat-only", endpoint: "http://127.0.0.1:8080/v1/systemone" },
+      ])
+    } finally {
+      delete process.env.DECISION_ROUTE_TEMPLATE_PROBE
+    }
+  })
+
+  test("skips entries without an id or usable baseURL", () => {
+    expect(registryProviderRoutes(undefined, process.env)).toEqual([])
+    expect(registryProviderRoutes([{ id: "missing-url", models: {} }], process.env)).toEqual([])
+    expect(
+      registryProviderRoutes(
+        [{ id: "placeholder", settings: { baseURL: "https://x/${UNRESOLVED}/v1" } }],
+        process.env,
+      ),
     ).toEqual([])
   })
 })

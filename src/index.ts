@@ -179,6 +179,7 @@ import {
   parseIdleAuto,
   parseDecisionIndex,
   decisionProvidersFromRegistry,
+  registryProviderRoutes,
   parsePoolProvidersOption,
   parsePoolDisjoint,
   parseBenchmarkViews,
@@ -654,6 +655,25 @@ async function discoverDecisionProviders(ctx: any, quiet = false): Promise<void>
     })
   }
   const hostOk = await discoverHostDecisionModels(ctx, found)
+  // The host decision-model catalog can name decision models for a provider
+  // whose registry record omits its models map, so registry-derived discovery
+  // skipped it and the catalog entry has no System One endpoint. Fill the
+  // route (and configured key) from the provider registry so long-context
+  // calls can take the direct transport instead of failing closed as
+  // no-endpoint.
+  const registryRoutes = new Map(
+    registryProviderRoutes(registry, process.env).map((route) => [route.id, route]),
+  )
+  for (const [id, target] of found) {
+    if (target.endpoint) continue
+    const route = registryRoutes.get(id)
+    if (!route) continue
+    target.endpoint = route.endpoint
+    if (!target.chain.apiKey && route.apiKey) {
+      target.chain = { ...target.chain, apiKey: route.apiKey }
+    }
+    if (!target.name && route.name) target.name = route.name
+  }
   // A transient registry/model-list failure (or a host-API demotion) must not
   // erase targets discovered earlier: a pin that was valid a moment ago still
   // is. Only entries whose source answered this pass may disappear.

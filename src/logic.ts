@@ -5862,6 +5862,70 @@ export interface DecisionProviderTarget {
   apiKey?: string
 }
 
+interface RegistryProviderRecord {
+  id: string
+  record: any
+  info: any
+  baseURL: string
+}
+
+/** Normalizes OpenCode provider-registry entries across host shapes: 2.0.x
+ * flat arrays, { data } wrappers, map-shaped registries and V2
+ * ProviderRecord.provider. Entries without an id or a usable settings.baseURL
+ * drop; an unresolved `${VAR}` placeholder (the host's own env-template
+ * convention) cannot become a judged endpoint either. */
+function registryProviderRecords(registry: unknown): RegistryProviderRecord[] {
+  const raw = unwrapEnvelope(registry)
+  const entries: Array<[string, any]> = Array.isArray(raw)
+    ? raw.map((entry: any) => [typeof entry?.id === "string" ? entry.id : "", entry])
+    : raw && typeof raw === "object"
+      ? Object.entries(raw as Record<string, any>)
+      : []
+  const out: RegistryProviderRecord[] = []
+  for (const [key, value] of entries) {
+    const record = value?.data ?? value
+    const info = record?.provider ?? record
+    const id = typeof info?.id === "string" && info.id ? info.id : key
+    const baseURL = info?.settings?.baseURL
+    if (!id || typeof baseURL !== "string" || baseURL.trim() === "") continue
+    if (/\$\{[^}]*\}/.test(baseURL)) continue
+    out.push({ id, record, info, baseURL })
+  }
+  return out
+}
+
+export interface RegistryProviderRoute {
+  id: string
+  endpoint: string
+  name?: string
+  apiKey?: string
+}
+
+/** System One routes for every provider registered in OpenCode, including
+ * providers whose models map is absent from the registry list: the host's
+ * decision-model catalog can still name their decision models, and
+ * long-context calls need the direct route derived from settings.baseURL. */
+export function registryProviderRoutes(
+  registry: unknown,
+  env: Record<string, string | undefined>,
+): RegistryProviderRoute[] {
+  const out: RegistryProviderRoute[] = []
+  for (const { id, info, baseURL } of registryProviderRecords(registry)) {
+    const settings = info?.settings
+    const apiKey = resolveEnvTemplate(
+      settings && typeof settings === "object" ? (settings as any).apiKey : undefined,
+      env,
+    )
+    out.push({
+      id,
+      endpoint: systemoneRoute(baseURL),
+      ...(typeof info?.name === "string" && info.name ? { name: info.name } : {}),
+      ...(apiKey ? { apiKey } : {}),
+    })
+  }
+  return out
+}
+
 /** Decision models declared by OpenCode's provider registry, including custom
  * providers from opencode.json. Handles the client's { data } wrapper, both
  * ProviderRecord.provider and flat entries, and models held as a map, object
@@ -5871,23 +5935,8 @@ export function decisionProvidersFromRegistry(
   registry: unknown,
   env: Record<string, string | undefined>,
 ): DecisionProviderTarget[] {
-  const raw = unwrapEnvelope(registry)
-  const entries: Array<[string, any]> = Array.isArray(raw)
-    ? raw.map((entry: any) => [typeof entry?.id === "string" ? entry.id : "", entry])
-    : raw && typeof raw === "object"
-      ? Object.entries(raw as Record<string, any>)
-      : []
   const out: DecisionProviderTarget[] = []
-  for (const [key, value] of entries) {
-    const record = value?.data ?? value
-    const info = record?.provider ?? record
-    const id = typeof info?.id === "string" && info.id ? info.id : key
-    const baseURL = info?.settings?.baseURL
-    if (!id || typeof baseURL !== "string" || baseURL.trim() === "") continue
-    // An unresolved `${VAR}` placeholder (the host's own env-template
-    // convention) cannot become a judged endpoint: skip the provider instead
-    // of composing a URL that pings into an opaque diagnostic.
-    if (/\$\{[^}]*\}/.test(baseURL)) continue
+  for (const { id, record, info, baseURL } of registryProviderRecords(registry)) {
     const rawModels = record?.models ?? info?.models
     const pairs: Array<[string, any]> = rawModels instanceof Map
       ? [...rawModels.entries()]
