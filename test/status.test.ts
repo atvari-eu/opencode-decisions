@@ -14,6 +14,7 @@ function audit(partial: Partial<AuditEntry> & { id: string; tone: AuditEntry["to
     at: 1_700_000_000_000,
     kind: "screen",
     summary: "summary",
+    judged: false,
     ...partial,
   }
 }

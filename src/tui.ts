@@ -24,15 +24,28 @@ import {
   DECISIONS_ERROR_MARK,
   DECISION_CONFIG_ERROR_MARK,
   SCREEN_NOTICE_MARK,
+  SIDEBAR_FEED_STORE_KEY,
+  SIDEBAR_PENDING_STORE_KEY,
+  SIDEBAR_USAGE_STORE_KEY,
+  createPendingRing,
   decisionModelTag,
   favoritesFirst,
+  feedRingAdd,
   parseScreenNotice,
+  parseSidebarEnabled,
   parseToastFilters,
   pickerSearchHits,
   screenEventItemOf,
+  sidebarFeedEntryOf,
+  sidebarUsageEmpty,
   toggleFavoriteRef,
   toastVisible,
+  usageAdd,
+  usageKindAdd,
   type ScreenVerdictItem,
+  type SidebarFeedStore,
+  type SidebarPendingStore,
+  type SidebarUsage,
   type ToastEvent,
   type ToastLevel,
 } from "./logic"
@@ -47,6 +60,7 @@ import {
   type DecisionModelStore,
   type DecisionRecentStore,
   type DecisionRouteStore,
+  type DecisionTuiOptions,
 } from "./rpc"
 import { AUDIT_STORE_KEY, appendAudit, auditEntryOf, type AuditEntry, type AuditKind } from "./audit"
 import { legacySeededStore } from "./tui-legacy-store"
@@ -60,6 +74,7 @@ import auditPanel from "./audit-panel.tsx"
 import statusPanel, { statusRefresh } from "./status-panel.tsx"
 import footerMarker from "./footer-marker.tsx"
 import footerModel, { sessionHolder } from "./footer-decision-model.tsx"
+import sidebarPanel from "./sidebar.tsx"
 import { showModelsDialog } from "./models-dialog.tsx"
 
 interface ToastOptions {
@@ -108,7 +123,10 @@ interface SelectOptions {
 }
 
 interface TuiContext {
-  /** The plugin entry's options; the TUI half reads `toasts` from here. */
+  /** The plugin entry's options as delivered to the TUI half - which the host
+   * leaves empty (entry options reach the server half only). The TUI-relevant
+   * values (`sidebar`, `toasts`) are resolved from the server over the
+   * decision-config rpc (`tuiOptions`), not read from here. */
   readonly options?: Readonly<Record<string, any>>
   readonly data: {
     readonly on: (
@@ -154,6 +172,7 @@ interface TuiContext {
       readonly describe?: (input: { sessionID?: string }) => Promise<any>
       readonly set?: (input: { sessionID: string; model: string }) => Promise<any>
       readonly reset?: (input: { sessionID: string }) => Promise<any>
+      readonly tuiOptions?: (input: Record<string, never>) => Promise<any>
     }
   }
 }
@@ -164,12 +183,16 @@ export default {
   id: "atvari.jev.tui",
   async setup(context: TuiContext & Record<string, any>) {
     const cleanups: Array<() => void | Promise<void>> = []
-    // -- event toast filtering --
-    // `toasts` sets, per event, the minimum severity that toasts (`info` /
-    // `success` / `warning` / `error`), `true` for all, or `false` to mute.
-    // Missing keys default to `error`, so warnings stay out of the corner
-    // until configured otherwise; the audit ring records every event anyway.
-    const toastFilters = parseToastFilters(context.options?.toasts)
+    // -- resolved TUI-relevant options --
+    // The host hands plugin entry options to the server half only - this
+    // half's `context.options` is empty there - so the server parses
+    // `sidebar` and `toasts` with the same pure parsers and this half reads
+    // the resolved values over the decision-config rpc (`tuiOptions`), once
+    // the connection is up (resolveTuiOptions below, retried on
+    // server.connected). Fail closed: until a resolution succeeds the
+    // defaults hold (sidebar off, toast floors as if unconfigured).
+    let toastFilters = parseToastFilters(undefined)
+    let sidebarEnabled = false
     const shouldToast = (event: ToastEvent, severity: ToastLevel): boolean =>
       toastVisible(toastFilters, event, severity)
     // -- status toasts --
@@ -248,6 +271,19 @@ export default {
     const routeStore = context.storage.memory<DecisionRouteStore>(DECISION_ROUTE_STORE_KEY, {
       initial: { sessions: {} },
     })
+    // Sidebar-only state (src/sidebar.tsx reads all three): the pending-permission
+    // ring fed by `permission` events, the judged feed fed by `screen` +
+    // `approval` events, and the per-process judgment usage totals fed by
+    // `usage` events. Memory stores - nothing persists, a TUI restart starts
+    // them empty. Opt-in (`sidebar: true`, resolved via the `tuiOptions` rpc):
+    // wireSidebar() creates them on the first successful resolution; with the
+    // option off (the default) none exist, so no sidebar store, ring, timer,
+    // or slot claim is wired at all. The handlers below reach them through
+    // these bindings (optional-chained), so they no-op until wired.
+    let pendingStore: [SidebarPendingStore, (updater: (draft: SidebarPendingStore) => void) => void] | undefined
+    let feedStore: [SidebarFeedStore, (updater: (draft: SidebarFeedStore) => void) => void] | undefined
+    let usageStore: [SidebarUsage, (updater: (draft: SidebarUsage) => void) => void] | undefined
+    let pendingRing: ReturnType<typeof createPendingRing> | undefined
     const recordAudit = (kind: AuditKind, data: any): void => {
       const entry = auditEntryOf(kind, data)
       if (!entry) return
@@ -259,6 +295,41 @@ export default {
           draft.items = appendAudit(draft.items, entry)
         })
       } catch {}
+      // The sidebar's judged feed mirrors every screen verdict and approval
+      // resolution (pass included) from the same events - a UI-only memory
+      // ring, never an extra audit row and never a transcript write. The
+      // projection (call/resource + the authoritative `judged` flag) lives in
+      // sidebarFeedEntryOf; verdict scores and reason tags never ride it. The
+      // usage kind counters are fed by the `usage` event alone, not here.
+      if (kind === "screen" || kind === "approval") {
+        try {
+          const feedEntry = sidebarFeedEntryOf(entry)
+          if (feedEntry) {
+            feedStore?.[1]?.((draft: SidebarFeedStore) => {
+              draft.entries = feedRingAdd(draft.entries, feedEntry)
+            })
+          }
+        } catch {}
+      }
+    }
+
+    // The sidebar's health refresh hook, called by the `usage` handler on
+    // every served judgment; a no-op while the sidebar is off (assigned in
+    // wireSidebar below, where the debounced scheduler lives).
+    let noteJudgmentServed: (sessionID?: string) => void = () => {}
+
+    // The decision-config subclient, built once and reused by every consumer
+    // (the tuiOptions resolver, refreshStatus, the picker commands): the
+    // descriptor construction resolves @opencode/plugin/rpc when the host has
+    // it; failure degrades to undefined and the commands toast the remedy.
+    let cachedRpc: any | undefined
+    let rpcChecked = false
+    const rpcOf = async (): Promise<any | undefined> => {
+      if (!rpcChecked) {
+        rpcChecked = true
+        cachedRpc = await decisionRpcClientOf(context)
+      }
+      return cachedRpc
     }
 
     const statusHandlers: Record<string, (data: any) => void> = {
@@ -365,6 +436,54 @@ export default {
           ...(typeof data?.sessionID === "string" ? { sessionID: data.sessionID } : {}),
         })
       },
+      // Sidebar feeds (src/sidebar.tsx reads the stores below): the pending
+      // ring from the server's generalized permission bus, and the per-process
+      // judgment usage totals. UI-only, never audit rows, never transcripts.
+      // The ring factory prunes expired entries on every write and schedules
+      // the expiry of the oldest live one, so a missed reply clears on
+      // schedule even with no further feed event.
+      permission: (data) => {
+        const phase = typeof data?.phase === "string" ? data.phase : ""
+        const requestID = typeof data?.requestID === "string" ? data.requestID : ""
+        if (!requestID) return
+        if (phase === "asked") {
+          pendingRing?.add({
+            requestID,
+            sessionID: typeof data?.sessionID === "string" ? data.sessionID : "",
+            action: typeof data?.action === "string" ? data.action : "",
+            resource: typeof data?.resource === "string" ? data.resource : "",
+            at: Date.now(),
+          })
+        } else if (phase === "replied") {
+          pendingRing?.remove(requestID)
+        }
+      },
+      usage: (data) => {
+        // Fail closed: only a finite, non-negative latency counts (a cache
+        // hit carries none and still increments the count - it is a judgment
+        // served). `kind` rides the calls that classify into a usage bucket
+        // (screen verdicts, approval resolutions); internal judgments (done-
+        // check, compaction, question auto-answers, find/judge) carry none
+        // and feed the total only. This handler is the sole writer of the
+        // usage totals - the audit ring no longer touches the kind counters.
+        const latency =
+          typeof data?.latency === "number" && Number.isFinite(data.latency) && data.latency >= 0
+            ? data.latency
+            : undefined
+        const kind = data?.kind === "shell" || data?.kind === "file" || data?.kind === "other" ? data.kind : undefined
+        try {
+          usageStore?.[1]?.((draft: SidebarUsage) => {
+            let next = usageAdd(draft, latency)
+            if (kind) next = usageKindAdd(next, kind)
+            draft.judgments = next.judgments
+            draft.latencies = next.latencies
+            draft.byKind = next.byKind
+          })
+        } catch {}
+        // A served judgment proves the chain serves: hand it to the sidebar's
+        // refresh hook (a no-op while the sidebar is off).
+        noteJudgmentServed(typeof data?.sessionID === "string" ? data.sessionID : undefined)
+      },
     }
 
     let rpcEventsActive = false
@@ -411,6 +530,7 @@ export default {
     try {
       const stopServer = context.data.on("server.connected", () => {
         void connectStatus()
+        void resolveTuiOptions()
       })
       cleanups.push(stopServer)
     } catch {}
@@ -429,7 +549,9 @@ export default {
         if (rpcEventsActive) return
         const item = parseScreenNotice(text)
         if (item) {
-          recordAudit("screen", item)
+          // Keep the session so the sidebar feed's session match works on
+          // hosts without the event surface (the legacy row carries none).
+          recordAudit("screen", typeof event?.sessionID === "string" ? { ...item, sessionID: event.sessionID } : item)
           showScreenVerdict(item)
         }
         return
@@ -480,19 +602,6 @@ export default {
       } catch {}
     }
 
-    // The decision-config subclient, built once (the descriptor construction
-    // resolves @opencode/plugin/rpc when the host has it; failure degrades to
-    // undefined and the commands toast the remedy).
-    let cachedRpc: any | undefined
-    let rpcChecked = false
-    const rpcOf = async (): Promise<any | undefined> => {
-      if (!rpcChecked) {
-        rpcChecked = true
-        cachedRpc = await decisionRpcClientOf(context)
-      }
-      return cachedRpc
-    }
-
     const currentSessionID = (): string | undefined => {
       const fromSlot = sessionHolder?.current
       if (typeof fromSlot === "string" && fromSlot) return fromSlot
@@ -505,8 +614,19 @@ export default {
     }
 
     let statusBusy = false
-    const refreshStatus = async (): Promise<void> => {
-      if (statusBusy) return
+    // A refresh arriving while one is in flight is queued, not dropped: a
+    // session switch mid-fetch would otherwise never land its snapshot. The
+    // wrapper keeps "requested with no session" distinct from "no request" -
+    // a bare `undefined` cannot tell those apart.
+    let pendingStatusRequest: { forSession?: string } | undefined
+    // `forSession` overrides the session the snapshot is fetched for: the
+    // sidebar slot renders one session's summary and knows its own
+    // sessionID; the command path passes nothing and rides currentSessionID().
+    const refreshStatus = async (forSession?: string): Promise<void> => {
+      if (statusBusy) {
+        pendingStatusRequest = { forSession }
+        return
+      }
       statusBusy = true
       writeStatus((draft) => {
         draft.fetching = true
@@ -522,7 +642,7 @@ export default {
           })
           return
         }
-        const sessionID = currentSessionID()
+        const sessionID = forSession ?? currentSessionID()
         const snapshot = await decision.status(sessionID ? { sessionID } : {})
         writeStatus((draft) => {
           draft.status = snapshot ?? null
@@ -537,6 +657,10 @@ export default {
         })
       } finally {
         statusBusy = false
+        // Drain the latest queued request now that the slot is free.
+        const pending = pendingStatusRequest
+        pendingStatusRequest = undefined
+        if (pending) void refreshStatus(pending.forSession)
       }
     }
     statusRefresh.current = () => {
@@ -557,6 +681,132 @@ export default {
       auditPanelError = String((err as Error)?.message ?? err)
       console.log(`[decision] tui: audit panel unavailable: ${auditPanelError}`)
     }
+
+    // -- decision sidebar: session summary in the host sidebar slot --
+    // Opt-in (`sidebar: true`, off by default): wireSidebar() runs on the
+    // first successful tuiOptions resolution that reports it on, so with the
+    // option off this never runs - no sidebar store, ring, timer, or slot
+    // claim is wired at all. Pure renderer (src/sidebar.tsx): tui.ts owns the
+    // feeds above and passes the route store in; the sidebar module neither
+    // imports ./rpc nor subscribes. onSession rides the slot's render callback:
+    // the sidebar's session changed, so refresh the status snapshot for it
+    // (debounced).
+    let sidebarWired = false
+    const wireSidebar = async (): Promise<void> => {
+      if (sidebarWired) return
+      sidebarWired = true
+      pendingStore = context.storage.memory<SidebarPendingStore>(SIDEBAR_PENDING_STORE_KEY, {
+        initial: { entries: [] },
+      })
+      feedStore = context.storage.memory<SidebarFeedStore>(SIDEBAR_FEED_STORE_KEY, {
+        initial: { entries: [] },
+      })
+      usageStore = context.storage.memory<SidebarUsage>(SIDEBAR_USAGE_STORE_KEY, {
+        initial: sidebarUsageEmpty(),
+      })
+      // The ring's writes prune expired entries and (re)schedule a one-shot
+      // prune for the oldest live entry's expiry, so a missed reply clears on
+      // schedule even while the sidebar sits idle (no feed event needed).
+      pendingRing = createPendingRing({
+        read: () => {
+          try {
+            return pendingStore?.[0]?.entries ?? []
+          } catch {
+            return []
+          }
+        },
+        write: (entries) => {
+          try {
+            pendingStore?.[1]?.((draft: SidebarPendingStore) => {
+              draft.entries = entries
+            })
+          } catch {}
+        },
+        now: () => Date.now(),
+        schedule: (delayMs, fire) => setTimeout(fire, delayMs),
+        clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout> | undefined),
+      })
+      cleanups.push(() => pendingRing?.dispose())
+      // The sidebar's health section populates without opening
+      // /decision-status: one debounced fetch at startup (in case the host does
+      // not render the slot until the sidebar is shown), plus one per session
+      // switch via the sidebar's onSession wiring below.
+      const SIDEBAR_REFRESH_DEBOUNCE_MS = 250
+      let sidebarRefreshTimer: ReturnType<typeof setTimeout> | undefined
+      const scheduleSidebarRefresh = (sessionID?: string): void => {
+        if (sidebarRefreshTimer) clearTimeout(sidebarRefreshTimer)
+        sidebarRefreshTimer = setTimeout(() => {
+          sidebarRefreshTimer = undefined
+          void refreshStatus(sessionID)
+        }, SIDEBAR_REFRESH_DEBOUNCE_MS)
+      }
+      // The refresh hook the `usage` handler calls: a served judgment is
+      // serving evidence, so while the snapshot still reads unhealthy a
+      // debounced refresh converges the health line. Debounce = latest wins
+      // within the window; a refresh arriving mid-fetch is queued behind the
+      // in-flight one (never dropped), so a session switch always lands.
+      noteJudgmentServed = (sessionID?: string): void => {
+        try {
+          const snap = statusStore[0]?.status
+          if (snap && snap.health && snap.health.ok !== true) {
+            scheduleSidebarRefresh(sessionID)
+          }
+        } catch {}
+      }
+      cleanups.push(() => {
+        if (sidebarRefreshTimer) clearTimeout(sidebarRefreshTimer)
+        sidebarRefreshTimer = undefined
+        noteJudgmentServed = () => {}
+      })
+      scheduleSidebarRefresh()
+      try {
+        const sidebarCleanup = await sidebarPanel.setup(context, {
+          routeStore,
+          onSession: (sessionID: string) => scheduleSidebarRefresh(sessionID),
+        })
+        cleanups.push(sidebarCleanup)
+      } catch (err) {
+        console.log(`[decision] tui: decision sidebar unavailable: ${String((err as Error)?.message ?? err)}`)
+      }
+    }
+
+    // Resolve the server-side TUI-relevant options over the cached rpc client
+    // (`tuiOptions`), bounded by a timeout and retried on server.connected
+    // until the first success. Fail closed: no surface, a timeout, a failure,
+    // or a malformed answer leaves the defaults in place (sidebar off, toast
+    // floors as if unconfigured) and retries on the next reconnect. On the
+    // first success, apply the resolved values and wire the sidebar when on.
+    const TUI_OPTIONS_TIMEOUT_MS = 2_000
+    let tuiOptionsResolved = false
+    const resolveTuiOptions = async (): Promise<void> => {
+      if (tuiOptionsResolved) return
+      try {
+        const decision = await rpcOf()
+        const tui = decision?.tuiOptions
+        if (typeof tui !== "function") return
+        const raw = await new Promise<any>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error("tuiOptions timeout")), TUI_OPTIONS_TIMEOUT_MS)
+          tui({}).then(
+            (value: any) => {
+              clearTimeout(timer)
+              resolve(value)
+            },
+            (err: unknown) => {
+              clearTimeout(timer)
+              reject(err)
+            },
+          )
+        })
+        if (!raw || typeof raw !== "object") return
+        toastFilters = parseToastFilters((raw as DecisionTuiOptions).toasts)
+        sidebarEnabled = parseSidebarEnabled((raw as DecisionTuiOptions).sidebar)
+        tuiOptionsResolved = true
+        if (sidebarEnabled) await wireSidebar()
+      } catch {
+        // Fail closed: keep the defaults; server.connected retries.
+      }
+    }
+    await resolveTuiOptions()
 
     // /decision-audit: open the event log. Always registered, so the command exists
     // even if the TSX panel failed to load (it then toasts why).

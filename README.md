@@ -16,6 +16,7 @@ A **decision model** answers typed questions about content with calibrated proba
 | **Approvals** | Permission requests are vetted (reversible? on-task? harmful?): routine work auto-runs, clearly harmful work is refused, you see only the uncertain middle. | on |
 | **Auto-answer questions** | The agent's `question` prompts are answered by the decision model instead of waiting for you, with a configurable `minConfidence` bar. | on |
 | **Compaction** | Context compaction keeps, truncates, or drops each tool call by decision-model verdict instead of summarizing - user and assistant text stays verbatim. | on |
+| **Decision sidebar** | A read-only, session-scoped summary in the host sidebar slot - health/model, pinned usage stats, route, pending approvals, and the judged feed. | off |
 
 Clean verdicts cost nothing: a passing screen, a delegated approval, or a likely-done probe writes nothing to the transcript and stays UI-only.
 
@@ -144,6 +145,7 @@ Screening, scrubbing, the judgment tools (including `decision_find`), approvals,
 | `autoAnswers` | on | [Auto-answer questions](docs/question-auto-answer.md) |
 | `approvals` | on (`false` opts out) | [Approvals](docs/approvals.md) |
 | `compaction` | on (`false` or `{ "enabled": false }` opts out) | [Compaction](docs/compaction.md) |
+| `sidebar` | off (`true` or `{ "enabled": true }` opts in) | [The decision sidebar](docs/tools.md#the-decision-sidebar) |
 | `toasts` | `error` floor for every event | [Event toasts](docs/tools.md#event-toasts-toasts) |
 
 ## Guarantees
@@ -161,7 +163,7 @@ Screening, scrubbing, the judgment tools (including `decision_find`), approvals,
 | Page | Covers |
 | --- | --- |
 | [Screening & scrubbing](docs/screening.md) | screen modes, thresholds, secret formats |
-| [Judgment tools & commands](docs/tools.md) | the three tools, the answer cache, commands, `/decision-audit`, `/decision-status` |
+| [Judgment tools & commands](docs/tools.md) | the three tools, the answer cache, commands, `/decision-audit`, `/decision-status`, the decision sidebar |
 | [Model routing](docs/routing.md) | the `Auto` entry, effort routing, candidate sources |
 | [Done-check](docs/done-check.md) | the idle completion probe |
 | [Semantic search](docs/find.md) | semantic code search |
