@@ -207,6 +207,21 @@ describe("plugin runtime harness", () => {
     expect(commands.has("decision-screen")).toBe(true)
   })
 
+  test("the tuiOptions rpc method answers the parsed TUI-relevant options", async () => {
+    // The host hands plugin entry options to the server half only; the TUI
+    // half reads the resolved values over this method (fail closed on its
+    // side - see tui-status.test.ts).
+    const plugin = await loadSetup()
+    const built = makeCtx({ ...APPROVALS_OPTIONS, sidebar: true, toasts: { screen: true } })
+    await plugin.setup(built.ctx)
+    const options = await built.rpcMethods[0].tuiOptions({})
+    expect(options).toEqual({ sidebar: true, toasts: { screen: true } })
+
+    const bare = makeCtx({})
+    await plugin.setup(bare.ctx)
+    expect(await bare.rpcMethods[0].tuiOptions({})).toEqual({ sidebar: false, toasts: {} })
+  })
+
   test("permission evaluate: rule allow", async () => {
     const event: any = { effect: "ask", action: "shell", resources: ["git status --short"] }
     await hooks.get("permission:evaluate")!(event)
@@ -596,6 +611,22 @@ describe("agent-initiated escalation (approvals.escalation)", () => {
     const selfEvent: any = { effect: "ask", action: "request_approval", resources: ["x"], sessionID: "ses_t" }
     await built.hooks.get("permission:evaluate")!(selfEvent)
     expect(selfEvent.effect).toBe("allow")
+  })
+
+  test("the permission event redacts the resource before it rides the bus", async () => {
+    const built = await buildEscalation()
+    const key = `sk-${"a1B2".repeat(8)}`
+    built.pushEvent({
+      type: "permission.asked",
+      data: { sessionID: "ses_red", action: "shell", id: "red1", resources: [`deploy with ${key}`] },
+    })
+    await settle()
+    const asked = built.events.filter((e) => e.name === "permission" && e.data?.phase === "asked")
+    expect(asked.length).toBeGreaterThan(0)
+    const resource = String(asked.at(-1)?.data?.resource ?? "")
+    // The raw secret never rides the UI-only event; the redaction marker does.
+    expect(resource).toContain("[REDACTED:api-key]")
+    expect(resource).not.toContain(key)
   })
 
   test("with escalation explicitly off, no tool and denials behave exactly as before", async () => {

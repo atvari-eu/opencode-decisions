@@ -14,6 +14,7 @@ const entry = (kind: AuditEntry["kind"], summary = "x"): AuditEntry => ({
   kind,
   summary,
   tone: "info",
+  judged: false,
 })
 
 describe("auditEntryOf", () => {
@@ -156,6 +157,27 @@ describe("auditEntryOf", () => {
     const deny = auditEntryOf("approval", { action: "question", outcome: "deny", reason: "nested" }, at)
     expect(deny?.decision).toBe("deny/nested")
     expect(deny?.tone).toBe("error")
+  })
+
+  test("judged is authoritative: an answered judgment, never a short-circuit", () => {
+    // Screen: a verdict that answered (not `error`, present).
+    expect(auditEntryOf("screen", { tool: "bash", verdict: "pass" }, at)?.judged).toBe(true)
+    expect(auditEntryOf("screen", { tool: "bash", verdict: "flagged" }, at)?.judged).toBe(true)
+    expect(auditEntryOf("screen", { tool: "bash", verdict: "error" }, at)?.judged).toBe(false)
+    expect(auditEntryOf("screen", { tool: "bash" }, at)?.judged).toBe(false) // no verdict
+    // Approval: the verdict rides the judged paths only; every short-circuit
+    // path (read-only fast-path, rules, grants, nested, gates, fail fallback)
+    // resolves without one.
+    expect(auditEntryOf("approval", { action: "shell", outcome: "allow", verdict: "approve" }, at)?.judged).toBe(true)
+    expect(auditEntryOf("approval", { action: "read", outcome: "allow", readonly: true }, at)?.judged).toBe(false)
+    expect(auditEntryOf("approval", { action: "shell", outcome: "allow", reason: "rule-allow" }, at)?.judged).toBe(false)
+    expect(auditEntryOf("approval", { action: "shell", outcome: "allow", reason: "grant" }, at)?.judged).toBe(false)
+    expect(auditEntryOf("approval", { action: "subagent", outcome: "ask", reason: "nested" }, at)?.judged).toBe(false)
+    expect(auditEntryOf("approval", { action: "shell", outcome: "gate" }, at)?.judged).toBe(false)
+    expect(auditEntryOf("approval", { action: "shell", outcome: "fail", cause: "timeout" }, at)?.judged).toBe(false)
+    // Non-judgment kinds are never judged.
+    expect(auditEntryOf("error", { message: "x" }, at)?.judged).toBe(false)
+    expect(auditEntryOf("scrub", { kind: "tool", hits: 1 }, at)?.judged).toBe(false)
   })
 
   test("malformed payloads are dropped", () => {
