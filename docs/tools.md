@@ -1,6 +1,6 @@
 # Decision-model tools, commands & the audit panel
 
-The tools use a `decision_` prefix and the commands a `/decision-` prefix, whatever decision model judges, so the guidance below applies whether you run `jev-1.13` or another decision model.
+The tools use a `decision_` prefix and the commands a `/decision-` prefix, whatever decision model judges, so the guidance below applies whether you run `jev-1.16` or another decision model.
 
 ## The judgment tools
 

@@ -98,7 +98,7 @@ const REGISTRY = [
 const GO_CATALOG = {
   data: [
     {
-      id: "jev-1.14",
+      id: "jev-1.16",
       name: "Go Decision",
       type: "decision",
       api: { systemone: { base_url: "https://go.test/sysone/v1" } },
@@ -242,7 +242,7 @@ describe("multi-provider /decision-models picker (fake host, no network)", () =>
       const info = await boot1.describe({ sessionID: "ses_x" })
       expect(info.models).toEqual([
         { id: "opencode/decision-c1", name: "Console Decision", group: "OpenCode API" },
-        { id: "opencode-go/jev-1.14", name: "Go Decision", group: "OpenCode Go" },
+        { id: "opencode-go/jev-1.16", name: "Go Decision", group: "OpenCode Go" },
         { id: "otherp/decision-h1", name: "Host One", group: "Other Provider" },
         { id: "otherp/decision-h2", name: "Host Two", group: "Other Provider" },
       ])
@@ -283,10 +283,10 @@ describe("multi-provider /decision-models picker (fake host, no network)", () =>
       // The Go ref judges on the Go route - the ping rides it without a
       // credential (the ping is a reachability check), but the judged call
       // fails closed: this host has no CLI store to read.
-      expect(await boot1.set({ sessionID: "ses_b", model: "opencode-go/jev-1.14" })).toEqual({ ok: true })
+      expect(await boot1.set({ sessionID: "ses_b", model: "opencode-go/jev-1.16" })).toEqual({ ok: true })
       expect(goPings().length).toBe(1)
       expect(goPings()[0]!.auth).toBeUndefined()
-      expect(goPings()[0]!.model).toBe("jev-1.14")
+      expect(goPings()[0]!.model).toBe("jev-1.16")
       let thrown = ""
       try {
         await judge(boot1.decide, "ses_b")

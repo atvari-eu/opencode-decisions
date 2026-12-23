@@ -15,15 +15,15 @@ describe("OpenCode Go decision models", () => {
     const body = {
       data: [
         { id: "glm-5.3", type: "chat" },
-        { id: "jev-1.14", name: "Decision 1.14", type: "decision", api: { systemone: { base_url: "https://opencode.ai/inference/go/systemone/v1" } } },
+        { id: "jev-1.16", name: "Decision 1.16", type: "decision", api: { systemone: { base_url: "https://opencode.ai/inference/go/systemone/v1" } } },
         { id: "gemini-decision-1", type: "decision" },
         { type: "decision" },
       ],
     }
     expect(parseGoDecisionModels(body)).toEqual({
-      models: ["jev-1.14", "gemini-decision-1"],
+      models: ["jev-1.16", "gemini-decision-1"],
       api: "https://opencode.ai/inference/go/systemone/v1",
-      names: { "jev-1.14": "Decision 1.14" },
+      names: { "jev-1.16": "Decision 1.16" },
     })
     expect(parseGoDecisionModels(null)).toEqual({ models: [] })
   })
@@ -111,7 +111,7 @@ describe("decisionModelTag", () => {
 
   test("a provider-prefixed decision ref drops the provider for the tag", () => {
     expect(decisionModelTag("opencode/jev-1.13-free")).toBe("(decision:1.13-free)")
-    expect(decisionModelTag("opencode-go/jev-1.14")).toBe("(decision:1.14)")
+    expect(decisionModelTag("opencode-go/jev-1.16")).toBe("(decision:1.16)")
   })
 })
 
