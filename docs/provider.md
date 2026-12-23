@@ -41,7 +41,7 @@ Anything else is a fault: an unregistered provider id, unreachable endpoint, or 
 `fallbacks` is an ordered list of model ids tried when a judged call fails with a retryable error. Every entry runs on the deployment its ref resolves to:
 
 ```jsonc
-{ "options": { "model": "jev-1.13-free", "fallbacks": ["opencode-go/jev-1.16"] } }
+{ "options": { "model": "opencode/jev-1.13-free", "fallbacks": ["opencode-go/jev-1.16"] } }
 ```
 
 - The chain is the effective primary (a `/decision-models` session pin, else `model` / `DECISION_MODEL` / the baked default) followed by the fallbacks, trimmed and de-duplicated in order.

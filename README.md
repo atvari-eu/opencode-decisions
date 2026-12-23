@@ -90,10 +90,10 @@ Screening, scrubbing, the judgment tools (including `decision_find`), approvals,
     {
       "package": "github:atvari-eu/opencode-decisions",
       "options": {
-        "model": "jev-1.16",           // judgment model (default: opencode/jev-1.16, or DECISION_MODEL)
-        "fallbacks": ["jev-1.13-free"], // optional retry chain on the same deployment
-        "fallbackCooldownMs": 3600000, // 1 h; 0 retries the failed model on the next call
-        "fallbackNotify": true,        // false silences the "using fallback" warning
+        "model": "opencode/jev-1.16",            // judgment model (default: opencode/jev-1.16, or DECISION_MODEL)
+        "fallbacks": ["opencode/jev-1.13-free"], // optional retry chain on the same deployment
+        "fallbackCooldownMs": 3600000,           // 1 h; 0 retries the failed model on the next call
+        "fallbackNotify": true,                  // false silences the "using fallback" warning
         "routes": {                    // routing meta models (default + review are built in)
           "default": {
             "candidates": ["openrouter/anthropic/claude-3.5-haiku", "anthropic/claude-sonnet-4"],
