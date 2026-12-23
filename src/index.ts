@@ -45,7 +45,7 @@
 //                                 user/assistant text stays verbatim
 //
 // Env contract:
-//   DECISION_MODEL (default: opencode/jev-1.16)
+//   DECISION_MODEL (default: opencode-go/jev-1.16)
 //   - `model` plugin option wins over DECISION_MODEL; both win over the default
 //   Deployments come from model refs, no env override: a full
 //   "<provider>/<id>" ref resolves through the OpenCode provider registry
@@ -958,7 +958,7 @@ function pluginVersion(): string {
 }
 
 function resolveModel(): string {
-  return OPTIONS_MODEL || process.env.DECISION_MODEL || "opencode/jev-1.16"
+  return OPTIONS_MODEL || process.env.DECISION_MODEL || "opencode-go/jev-1.16"
 }
 
 // Fingerprint of the deployment a given model would judge on: endpoint+model,

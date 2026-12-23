@@ -2,7 +2,7 @@
 
 An [OpenCode](https://opencode.ai) plugin that wires decision-model judgments - System One, with Jev as the default model - into OpenCode automatically, with no companion skill and no prompt plumbing.
 
-A **decision model** answers typed questions about content with calibrated probabilities instead of generating text. **System One** is the decision-model family this plugin speaks today, and **Jev** (`jev-1.16`) is its default model - point it at any decision model the host serves per deployment (`model` option, `DECISION_MODEL`) or per session (`/decision-models`); older hosts and the direct route need a System One endpoint. Tool and command names use `decision_` / `decision-` prefixes whatever model judges. The plugin puts those judgments at the judgment-shaped moments of an agent session:
+A **decision model** answers typed questions about content with calibrated probabilities instead of generating text. **System One** is the decision-model family this plugin speaks today, and **Jev** (`opencode-go/jev-1.16`, with `opencode` as a fall-back provider) is its default model - point it at any decision model the host serves per deployment (`model` option, `DECISION_MODEL`) or per session (`/decision-models`); older hosts and the direct route need a System One endpoint. Tool and command names use `decision_` / `decision-` prefixes whatever model judges. The plugin puts those judgments at the judgment-shaped moments of an agent session:
 
 | Feature | What it does | Default |
 | --- | --- | --- |
@@ -90,8 +90,8 @@ Screening, scrubbing, the judgment tools (including `decision_find`), approvals,
     {
       "package": "github:atvari-eu/opencode-decisions",
       "options": {
-        "model": "opencode/jev-1.16",            // judgment model (default: opencode/jev-1.16, or DECISION_MODEL)
-        "fallbacks": ["opencode/jev-1.13-free"], // optional retry chain on the same deployment
+        "model": "opencode-go/jev-1.16",         // judgment model (default: opencode-go/jev-1.16, or DECISION_MODEL)
+        "fallbacks": ["opencode/jev-1.16"],      // optional retry chain; each ref uses its own deployment
         "fallbackCooldownMs": 3600000,           // 1 h; 0 retries the failed model on the next call
         "fallbackNotify": true,                  // false silences the "using fallback" warning
         "routes": {                    // routing meta models (default + review are built in)
@@ -127,7 +127,7 @@ Screening, scrubbing, the judgment tools (including `decision_find`), approvals,
 | `tools` | on | [Tools & commands](docs/tools.md) |
 | `commands` | on | [Tools & commands](docs/tools.md) |
 | `cache` | on | [Tools & commands](docs/tools.md) |
-| `model` | `DECISION_MODEL` env / `opencode/jev-1.16` | [Provider](docs/provider.md) |
+| `model` | `DECISION_MODEL` env / `opencode-go/jev-1.16` | [Provider](docs/provider.md) |
 | `fallbacks` | none | [Provider](docs/provider.md#judgment-model-fallbacks) |
 | `fallbackCooldownMs` | `3600000` (1 h) | [Provider](docs/provider.md#judgment-model-fallbacks) |
 | `fallbackNotify` | `true` | [Provider](docs/provider.md#judgment-model-fallbacks) |

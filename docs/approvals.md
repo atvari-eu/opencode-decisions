@@ -89,7 +89,7 @@ The same file shows both halves:
     {
       "package": "github:atvari-eu/opencode-decisions",
       "options": {
-        "model": "opencode/jev-1.16",
+        "model": "opencode-go/jev-1.16",
         "approvals": {
           // full delegation is the default; explicit keys are the knobs:
           "onGate": "deny",                // "ask" holds gate hits at the prompt instead

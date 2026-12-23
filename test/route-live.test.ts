@@ -17,7 +17,7 @@
 // run intends. The key itself is never logged or printed here.
 //
 // Model: the run command decides (DECISION_MODEL), never the fixture; the
-// plugin reads it from env or the `model` plugin option (opencode/jev-1.16
+// plugin reads it from env or the `model` plugin option (opencode-go/jev-1.16
 // stays the baked default).
 //
 // Every test owns explicit timeouts: bun's default 5s is far below a live

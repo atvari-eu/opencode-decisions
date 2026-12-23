@@ -5257,13 +5257,13 @@ export function footerAutoLabel(
 // ---------------------------------------------------------------------------
 
 // Last-resort picker candidates for boots where neither the decision catalog
-// nor its storage snapshot answers: full refs to the Console models (jev-1.16
-// is the default, "-free" is the no-cost tier) and the Go plan's decision
-// model, so each routes to its own deployment.
+// nor its storage snapshot answers: full refs to the Go plan's non-free Jev
+// (preferred over the pay-as-you-go Console one, which remains as a fallback)
+// and the Console's no-cost tier, so each routes to its own deployment.
 export const PICKER_DEFAULT_MODELS = [
+  "opencode-go/jev-1.16",
   "opencode/jev-1.16",
   "opencode/jev-1.13-free",
-  "opencode-go/jev-1.16",
 ]
 
 /** Candidate ids for the /decision-models picker: a "models" plugin option replaces
