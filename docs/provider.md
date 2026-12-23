@@ -29,7 +29,7 @@ There is no `provider` plugin option: the model id carries the deployment. On ol
 }
 ```
 
-Decision models are discovered from the provider registry and the models.dev `type=decision` catalog; a config change is picked up on the next registry read (the picker and each judged call re-read it). A provider with no resolvable credential is still listed, but its judged calls fail closed. A `baseURL` that still contains an unresolved `${VAR}` env placeholder is skipped for direct System One resolution; a host decision model with that id may still be judged through the host API when the host exposes one. `type: "decision"` also keeps a decision-only model out of OpenCode's own `/models` chat picker.
+Decision models are discovered from the provider registry and the models.dev `type=decision` catalog; a config change is picked up on the next registry read (the picker and each judged call re-read it). A provider with no resolvable credential is still listed, but its judged calls fail closed. A `baseURL` that still contains an unresolved `${VAR}` env placeholder is skipped for direct System One resolution; a host decision model with that id may still be judged through the host API when the host exposes one. `type: "decision"` also keeps a decision-only model out of OpenCode's own `/models` chat picker. Picker section headers use each provider's own display name from the registry (for example "OpenCode API" and "OpenCode Go"), falling back to the decision catalog's provider name, then the provider id.
 
 - **`opencode`** and **`opencode-go`** are the built-in Console profiles. Their System One route comes from the decision catalog (baked product route as last resort), not from the chat `baseURL`.
 - **Bare ids** judge on the default Console deployment.

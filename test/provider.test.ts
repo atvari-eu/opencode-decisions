@@ -14,6 +14,7 @@ import {
   inlineScreenFailure,
   decisionUserError,
   providerInfoBaseURL,
+  providerNamesFromRegistry,
   resolveEnvTemplate,
   resolveProviderBaseURL,
   surfaceTitle,
@@ -104,6 +105,16 @@ describe("decisionProvidersFromRegistry", () => {
       fromRegistry([{ id: "local", settings: local.settings, models: { chat: { type: "chat" } } }]),
     ).toEqual([])
     expect(fromRegistry(undefined)).toEqual([])
+  })
+
+  test("providerNamesFromRegistry names every provider, whatever the shape", () => {
+    expect([...providerNamesFromRegistry([local])]).toEqual([["local", "Local"]])
+    expect(
+      [...providerNamesFromRegistry({ data: [{ provider: { id: "vercel", name: "Vercel AI Gateway" }, models: {} }] })],
+    ).toEqual([["vercel", "Vercel AI Gateway"]])
+    expect([...providerNamesFromRegistry({ acme: { name: " Acme " } })]).toEqual([["acme", "Acme"]])
+    expect([...providerNamesFromRegistry([{ id: "noname", settings: {} }, null, undefined])]).toEqual([])
+    expect([...providerNamesFromRegistry(undefined)]).toEqual([])
   })
 
   test("a baseURL with an unresolved ${VAR} placeholder is skipped", () => {

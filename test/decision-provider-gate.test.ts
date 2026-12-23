@@ -66,6 +66,7 @@ async function boot(
   options: Record<string, unknown> = {},
   registry: unknown = REGISTRY,
   modelList: unknown = { data: [] },
+  hostDecisions = false,
 ) {
   const home = mkdtempSync(join(tmpdir(), "decision-decision-discovery-"))
   SCRATCH.push(home)
@@ -136,7 +137,14 @@ async function boot(
     websearch: { transform: transformNs },
     generate: { transform: transformNs },
     credential: { transform: transformNs },
-    experimental: { transform: transformNs },
+    experimental: hostDecisions
+      ? {
+          transform: transformNs,
+          generate: {
+            decisions: async () => ({ answers: [{ type: "predicate", name: "deploy-check", probability: 1 }] }),
+          },
+        }
+      : { transform: transformNs },
     client: {},
   }
   await (plugin as any).setup(ctx)
@@ -215,6 +223,49 @@ describe("configured decision providers (fake host, no network)", () => {
       }))
       const info = await host.describe({ sessionID: "ses_x" })
       expect(info.models.map((m: any) => m.id)).toContain("other/Other-Model")
+    } finally {
+      restore()
+    }
+  })
+
+  test("host-discovered providers are labelled with their registry display names", async () => {
+    const restore = stubFetch()
+    try {
+      const registry = [
+        {
+          id: "opencode",
+          name: "OpenCode API",
+          activation: "enabled",
+          settings: { baseURL: "https://opencode.ai/zen/v1" },
+          models: {},
+        },
+        {
+          id: "vercel",
+          name: "Vercel AI Gateway",
+          activation: "enabled",
+          settings: { baseURL: "https://ai-gateway.vercel.sh/v1" },
+          models: {},
+        },
+      ]
+      const host = await boot(
+        {},
+        registry,
+        (input: any) => ({
+          data: (input?.types ?? []).includes("decision")
+            ? [
+                { providerID: "opencode", id: "jev-1.13", name: "Jev 1.13", type: "decision" },
+                { providerID: "vercel", id: "s1-fast", name: "S1 Fast", type: "decision" },
+              ]
+            : [
+                { providerID: "opencode", id: "jev-1.13", type: "chat" },
+                { providerID: "vercel", id: "s1-fast", type: "chat" },
+              ],
+        }),
+        true,
+      )
+      const info = await host.describe({ sessionID: "ses_x" })
+      expect(info.models).toContainEqual({ id: "opencode/jev-1.13", name: "Jev 1.13", group: "OpenCode API" })
+      expect(info.models).toContainEqual({ id: "vercel/s1-fast", name: "S1 Fast", group: "Vercel AI Gateway" })
     } finally {
       restore()
     }

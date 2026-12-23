@@ -73,6 +73,18 @@ const DECISION_CATALOG = {
 
 const REGISTRY = [
   {
+    id: "opencode",
+    name: "OpenCode API",
+    settings: { baseURL: "https://opencode.ai/zen/v1" },
+    models: {},
+  },
+  {
+    id: "opencode-go",
+    name: "OpenCode Go",
+    settings: { baseURL: "https://opencode.ai/zen/go/v1" },
+    models: {},
+  },
+  {
     id: "otherp",
     name: "Other Provider",
     settings: { baseURL: "https://host.test/v1", apiKey: "{env:HOST_TEST_KEY}" },
@@ -229,7 +241,7 @@ describe("multi-provider /decision-models picker (fake host, no network)", () =>
     try {
       const info = await boot1.describe({ sessionID: "ses_x" })
       expect(info.models).toEqual([
-        { id: "opencode/decision-c1", name: "Console Decision", group: "OpenCode" },
+        { id: "opencode/decision-c1", name: "Console Decision", group: "OpenCode API" },
         { id: "opencode-go/jev-1.14", name: "Go Decision", group: "OpenCode Go" },
         { id: "otherp/decision-h1", name: "Host One", group: "Other Provider" },
         { id: "otherp/decision-h2", name: "Host Two", group: "Other Provider" },

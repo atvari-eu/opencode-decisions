@@ -131,7 +131,7 @@ import {
   awaitingUserInput,
   describeModelRows,
   parseGoDecisionModels,
-  PICKER_PROVIDER_LABELS,
+  providerNamesFromRegistry,
   doneTranscript,
   doneVerdict,
   effectiveDecisionModel,
@@ -615,31 +615,38 @@ let DECISION_TARGETS = new Map<string, DecisionTarget>()
  * closed at credential resolution. */
 async function discoverDecisionProviders(ctx: any, quiet = false): Promise<void> {
   const found = new Map<string, DecisionTarget>()
+  // Configured providers take precedence for their own ids: settings.baseURL
+  // is the deployment of record. The Console profiles keep their product
+  // routes, since their configured baseURL is the chat endpoint. The
+  // registry also names every provider (Provider.Info.name, "OpenCode API",
+  // "OpenCode Go", ...): it is the picker label for every provider,
+  // including ones whose decision models only surface via the host catalog.
+  const registryRead = await hostCatalogRead(ctx, "provider")
+  const registry = registryRead.value
+  const registryOk = registryRead.ok
+  const registryNames = providerNamesFromRegistry(registry)
   const consoleEntry = DECISION_INDEX["opencode"]
   const consoleEndpoint = decisionEndpointFor("opencode") ?? CONSOLE_SYSTEMONE
   if (consoleEntry && consoleEntry.models.length > 0) {
+    const consoleName = registryNames.get("opencode") ?? consoleEntry.name
     found.set("opencode", {
       endpoint: consoleEndpoint,
       chain: credentialChain("opencode"),
       models: consoleEntry.models,
-      ...(consoleEntry.name ? { name: consoleEntry.name } : {}),
+      ...(consoleName ? { name: consoleName } : {}),
       ...(consoleEntry.names && Object.keys(consoleEntry.names).length > 0 ? { names: consoleEntry.names } : {}),
     })
   }
   if (GO_DECISION_API && GO_DECISIONS.length > 0) {
+    const goName = registryNames.get("opencode-go")
     found.set("opencode-go", {
       endpoint: systemoneRoute(GO_DECISION_API),
       chain: credentialChain("opencode-go"),
       models: GO_DECISIONS,
+      ...(goName ? { name: goName } : {}),
       ...(GO_DECISION_NAMES && Object.keys(GO_DECISION_NAMES).length > 0 ? { names: GO_DECISION_NAMES } : {}),
     })
   }
-  // Configured providers take precedence for their own ids: settings.baseURL
-  // is the deployment of record. The Console profiles keep their product
-  // routes, since their configured baseURL is the chat endpoint.
-  const registryRead = await hostCatalogRead(ctx, "provider")
-  const registry = registryRead.value
-  const registryOk = registryRead.ok
   for (const target of decisionProvidersFromRegistry(registry, process.env)) {
     if (target.id === "opencode" || target.id === "opencode-go") continue
     found.set(target.id, {
@@ -649,11 +656,13 @@ async function discoverDecisionProviders(ctx: any, quiet = false): Promise<void>
         ...(target.apiKey ? { apiKey: target.apiKey } : {}),
       },
       models: target.models,
-      ...(target.name ? { name: target.name } : {}),
+      ...(target.name ?? registryNames.get(target.id)
+        ? { name: target.name ?? registryNames.get(target.id) }
+        : {}),
       ...(target.names ? { names: target.names } : {}),
     })
   }
-  const hostOk = await discoverHostDecisionModels(ctx, found)
+  const hostOk = await discoverHostDecisionModels(ctx, found, registryNames)
   // A transient registry/model-list failure (or a host-API demotion) must not
   // erase targets discovered earlier: a pin that was valid a moment ago still
   // is. Only entries whose source answered this pass may disappear.
@@ -674,7 +683,11 @@ async function discoverDecisionProviders(ctx: any, quiet = false): Promise<void>
  * slice (System One, OpenAI Decisions, Cloudflare, Google protocols), so every
  * model OpenCode can judge shows up in /decision-models. A failed read only keeps
  * the other sources; no network or credentials are involved here. */
-async function discoverHostDecisionModels(ctx: any, found: Map<string, DecisionTarget>): Promise<boolean> {
+async function discoverHostDecisionModels(
+  ctx: any,
+  found: Map<string, DecisionTarget>,
+  registryNames: ReadonlyMap<string, string> = new Map(),
+): Promise<boolean> {
   if (!HOST_DECISIONS) return false
   const read = await hostCatalogRead(ctx, "model", { types: ["decision"] })
   if (!read.ok) return false
@@ -685,9 +698,20 @@ async function discoverHostDecisionModels(ctx: any, found: Map<string, DecisionT
       if (!row || typeof row.providerID !== "string" || typeof row.id !== "string") continue
       if (row.type !== undefined && row.type !== "decision") continue
       const id = typeof row.modelID === "string" && row.modelID ? row.modelID : row.id
+      // Model rows carry no provider name; the registry name wins, then any
+      // name a row shape does carry, then the decision catalog's.
+      const rowProviderName =
+        typeof row.providerName === "string" && row.providerName.trim() !== ""
+          ? row.providerName.trim()
+          : typeof row.provider?.name === "string" && row.provider.name.trim() !== ""
+            ? row.provider.name.trim()
+            : undefined
+      const providerName =
+        registryNames.get(row.providerID) ?? rowProviderName ?? DECISION_INDEX[row.providerID]?.name
       const existing = found.get(row.providerID)
       if (existing) {
         if (!existing.models.includes(id)) existing.models.push(id)
+        if (providerName) existing.name = providerName
         if (typeof row.name === "string") {
           existing.names = { ...(existing.names ?? {}), [id]: row.name }
         }
@@ -695,7 +719,7 @@ async function discoverHostDecisionModels(ctx: any, found: Map<string, DecisionT
         found.set(row.providerID, {
           chain: credentialChain(row.providerID),
           models: [id],
-          name: row.providerID,
+          name: providerName ?? row.providerID,
           ...(typeof row.name === "string" ? { names: { [id]: row.name } } : {}),
         })
       }
@@ -3450,7 +3474,7 @@ export default Plugin.define({
         pickerProviderEnabled(provider)
           ? target.models.map((id) => ({
               id: `${provider}/${id}`,
-              group: PICKER_PROVIDER_LABELS[provider] ?? target.name ?? provider,
+              group: target.name ?? DECISION_INDEX[provider]?.name ?? provider,
               ...(target.names?.[id] ? { name: target.names[id] } : {}),
             }))
           : [],

@@ -5519,14 +5519,12 @@ export interface DecisionModelRow {
   group?: string
 }
 
-/** Picker section labels for the known OpenCode providers. Other providers
- * take their name from the decision catalog and fall back to their id. A
- * grouped picker ref is always "<provider>/<id>"; bare ids only come from a
- * custom "models" option or a pin saved before refs were prefixed. */
-export const PICKER_PROVIDER_LABELS: Record<string, string> = {
-  opencode: "OpenCode",
-  "opencode-go": "OpenCode Go",
-}
+/** Picker section labels are the providers' own display names (the host
+ * provider registry's `Provider.Info.name`, e.g. "OpenCode API" and
+ * "OpenCode Go"), resolved at discovery in src/index.ts; the decision
+ * catalog's provider name is the fallback, then the provider id. A grouped
+ * picker ref is always "<provider>/<id>"; bare ids only come from a custom
+ * "models" option or a pin saved before refs were prefixed. */
 
 /** The decision rows of the Go models endpoint, their display names and the
  * System One api base they name. Non-decision rows and rows without an id are
@@ -5703,7 +5701,7 @@ export function pickerRows(
   // The native picker puts OpenCode Go first, then OpenCode, other providers
   // alphabetically, and Free last.
   const providerRank = (label: string): number =>
-    label === "OpenCode Go" ? 0 : label === "OpenCode" ? 1 : label === "Free" ? 3 : 2
+    label === "OpenCode Go" ? 0 : label === "OpenCode API" || label === "OpenCode" ? 1 : label === "Free" ? 3 : 2
   const groups = [...byProvider].sort(
     (a, b) => providerRank(a[0]) - providerRank(b[0]) || a[0].localeCompare(b[0]),
   )
@@ -5867,6 +5865,37 @@ export interface DecisionProviderTarget {
  * ProviderRecord.provider and flat entries, and models held as a map, object
  * or array. Only entries typed "decision" count; a provider without a baseURL
  * or decision models is skipped. */
+/** Every provider's display name from the host provider registry, keyed by
+ * provider id. Unlike decisionProvidersFromRegistry this keeps providers
+ * with no baseURL or no decision models in the registry map: their decision
+ * models may only surface through the host model catalog, which carries
+ * provider ids but no provider names - the registry name is the label the
+ * picker shows for them. Handles the same shapes (the { data } wrapper,
+ * arrays, maps, and the V2 ProviderRecord.provider nesting). */
+export function providerNamesFromRegistry(registry: unknown): Map<string, string> {
+  const raw = unwrapEnvelope(registry)
+  const entries: Array<[string, any]> = Array.isArray(raw)
+    ? raw.map((entry: any) => [typeof entry?.id === "string" ? entry.id : "", entry])
+    : raw && typeof raw === "object"
+      ? Object.entries(raw as Record<string, any>)
+      : []
+  const out = new Map<string, string>()
+  for (const [key, value] of entries) {
+    const record = value?.data ?? value
+    const info = record?.provider ?? record
+    const id = typeof info?.id === "string" && info.id ? info.id : key
+    if (!id || out.has(id)) continue
+    const name =
+      typeof info?.name === "string" && info.name.trim() !== ""
+        ? info.name.trim()
+        : typeof record?.name === "string" && record.name.trim() !== ""
+          ? record.name.trim()
+          : undefined
+    if (name) out.set(id, name)
+  }
+  return out
+}
+
 export function decisionProvidersFromRegistry(
   registry: unknown,
   env: Record<string, string | undefined>,
