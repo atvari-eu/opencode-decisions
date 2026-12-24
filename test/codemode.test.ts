@@ -142,6 +142,21 @@ describe("judge Code Mode projection", () => {
     const parsed = JSON.parse(result.content)
     expect(parsed.summary).toBe("probe")
     expect(parsed.answers.q.noul).toBe(0.7)
+    // Chat mode declares no output schema: the host errors on a schemaless
+    // result that carries `output`, so a flag-free call returns content only.
+    expect("output" in result).toBe(false)
+  })
+
+  test("Code Mode calls carry the output the projection schema declares", async () => {
+    const { judge } = await boot("2.4.0")
+    const result = await judge.execute(
+      { summary: "probe", state: { probe: "state" }, questions: [{ id: "q", type: "noul", instructions: "ok?" }] },
+      { sessionID: "ses_codemode", codemode: true, signal: AbortSignal.timeout(10_000) },
+    )
+    expect(result.output.summary).toBe("probe")
+    expect(result.output.answers.q.noul).toBe(0.7)
+    expect(typeof result.output.cached).toBe("boolean")
+    expect(result.content).toBe(JSON.stringify(result.output, null, 2))
   })
 
   test("older hosts keep the boolean form so tool registration cannot break", async () => {

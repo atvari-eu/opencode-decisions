@@ -348,6 +348,9 @@ interface ToolContext {
   /** Present on host builds ≥ ~2.0.32 (the tool executor context): lets a
    * tool's judgment ride the calling session's /decision-models pin. */
   sessionID?: string
+  /** True when the host invokes the tool from Code Mode; the host then
+   * validates the result against the declared Code Mode output schema. */
+  codemode?: boolean
 }
 
 // ---------------------------------------------------------------------------
@@ -6532,9 +6535,13 @@ export default Plugin.define({
               context.sessionID,
             )
             await context.progress?.({ status: `decision ${cached ? "(cached)" : ""}` })
-            return {
-              content: JSON.stringify({ summary: input.summary, ...reply, cached }, null, 2),
-            }
+            // Only Code Mode calls carry the declared output schema, and a
+            // schemaless result returning `output` is a host error, so the
+            // key rides only there; `content` stays the exact string
+            // chat-mode parsers have always read.
+            const out = { summary: input.summary, ...reply, cached }
+            const content = JSON.stringify(out, null, 2)
+            return context.codemode === true ? { content, output: out } : { content }
           },
         })
 
