@@ -169,6 +169,7 @@ import {
   mergeApprovalStats,
   parseAuthExport,
   parseAuthExportMeta,
+  parseSidebarEnabled,
   parseToastFilters,
   parseAgentProfiles,
   parseRouteEntries,
@@ -279,6 +280,8 @@ import {
   screenNeedsAttention,
   screenVerdict,
   screenWithholds,
+  sidebarKindOf,
+  type SidebarUsageKind,
   shouldNotifyIncomplete,
   toRef,
   toolCallSummary,
@@ -294,7 +297,8 @@ import {
   runScreen,
   secretScoreNormalized,
 } from "./screen"
-import { makeDecisionRpc, migrateLegacyStorage, type DecisionModelsInfo, type DecisionScreenEvent, type DecisionSetResult, type DecisionStatusInfo } from "./rpc"
+import { makeDecisionRpc, migrateLegacyStorage, type DecisionModelsInfo, type DecisionScreenEvent, type DecisionSetResult, type DecisionStatusInfo, type DecisionTuiOptions } from "./rpc"
+import { sharedState } from "./shared-state"
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
@@ -400,10 +404,14 @@ interface AuthProvenance {
   expiresAt?: number
 }
 
-let LAST_AUTH: AuthProvenance | undefined
+// Cross-instance shared: recorded during credential resolution (a judgment
+// hook, instance A) and read by the status rpc handler (instance B). Without
+// sharing, B reports no/stale provenance. Held in an object so the singleton
+// identity is stable across module instances (the field mutates in place).
+const LAST_AUTH_STATE = sharedState("lastAuth", () => ({ auth: undefined as AuthProvenance | undefined }))
 
 function rememberAuth(auth: AuthProvenance): void {
-  LAST_AUTH = auth
+  LAST_AUTH_STATE.auth = auth
 }
 
 // Credential cache, keyed by integration id; module-level so the
@@ -931,17 +939,26 @@ let GATE_DIAGNOSTIC_LOGGED = false
 // Verdicts key on the resolved (endpoint, model) fingerprint, so /decision-models
 // picks gate independently of the chain.
 type DeployVerdict = { ok: boolean; fault?: DeploymentFault; at?: string }
-const DEPLOY_VERDICTS = new Map<string, DeployVerdict>()
+// Cross-instance shared: the judgment hook (instance A) records verdicts here
+// and the status/describe rpc handlers (instance B) read them. A per-instance
+// map leaves B empty - the live health-never-converges fault. Verdicts key on
+// the resolved (endpoint, model) fingerprint, so the stale-fault invalidation
+// (setup's deferred delete + the registry-sensitive fingerprint) is unchanged:
+// sharing the map widens visibility, it does not weaken invalidation.
+const DEPLOY_VERDICTS = sharedState<Map<string, DeployVerdict>>("deployVerdicts", () => new Map())
 // One inflight ping per fingerprint: concurrent judged calls and picker
-// switches share the deployment check instead of racing it.
-const DEPLOY_INFLIGHT = new Map<string, Promise<DeployVerdict>>()
+// switches share the deployment check instead of racing it. Shared with
+// DEPLOY_VERDICTS so the dedupe also spans instances.
+const DEPLOY_INFLIGHT = sharedState<Map<string, Promise<DeployVerdict>>>("deployInflight", () => new Map())
 // Fingerprint of the resolved chain deployment (endpoint + chain model); sets
 // the once-per-session error-row scope for calls that never had a sessionID.
 let DEPLOY_FINGERPRINT = ""
 
 // Judgment-cache counters since process start, for /decision-status. The durable
 // cache itself lives in plugin storage; these only summarize its use.
-const JUDGMENT_CACHE_STATS = { hits: 0, misses: 0 }
+// Cross-instance shared: the judgment hook (A) increments them and the status
+// features (B) reads them; per-instance would report B's own (zero) counts.
+const JUDGMENT_CACHE_STATS = sharedState("judgmentCacheStats", () => ({ hits: 0, misses: 0 }))
 
 /** Best-effort plugin version for /decision-status. The single-file Nix install has
  * no package.json beside the entrypoint, so a miss reads as "unknown". */
@@ -3073,6 +3090,12 @@ export default Plugin.define({
     // waits for the human. On by default: `false` disables it, an object
     // tunes minConfidence / margin / timeout / contextChars.
     const autoAnswers = parseQuestionAnswerOptions(o.autoAnswers)
+    // TUI-relevant options: the host hands plugin entry options to the server
+    // half only (the TUI half's context.options is empty there), so they are
+    // parsed here with the same pure parsers the TUI uses and delivered over
+    // the decision-config rpc (`tuiOptions`).
+    const sidebarOption = parseSidebarEnabled(o.sidebar)
+    const tuiToastFilters = parseToastFilters(o.toasts)
     const approvalsRaw: any = o.approvals
     const approvalsObj: any = typeof approvalsRaw === "object" && approvalsRaw !== null ? approvalsRaw : {}
     // On by default: omitting the key behaves like `approvals: true` (full
@@ -3320,6 +3343,7 @@ export default Plugin.define({
       signal?: AbortSignal,
       sessionID?: string,
       longContext = false,
+      usageKind?: SidebarUsageKind,
     ): Promise<{ reply: DecisionReply; cached: boolean }> {
       // Decision targets are re-read here (and with them the provider gate),
       // since config providers can register after this plugin's setup pass.
@@ -3338,6 +3362,7 @@ export default Plugin.define({
       for (const { model, until } of cooling) {
         console.log(`[decision] fallbacks: ${model} cooling down for ${Math.ceil((until - now) / 1000)}s`)
       }
+      const startedAt = Date.now()
       const outcome = await runModelChain(runnable, {
         // Only while the primary is actually filtered by its cooldown: after
         // it comes back, a fresh failure of its own must win over a stale
@@ -3420,6 +3445,17 @@ export default Plugin.define({
           )
         }
       }
+      // Usage feed: one UI-only event per judgment served, cache hits
+      // included (the verdict answered); latency rides fresh calls only (a
+      // cache hit spends no model call). `kind` rides the calls that classify
+      // into a usage bucket (screen verdicts, approval resolutions); internal
+      // judgments (done-check, compaction, question auto-answers, find/judge)
+      // carry none and feed the total only. Never a transcript row.
+      emitDecisionEvent("usage", {
+        ...(sessionID ? { sessionID } : {}),
+        ...(outcome.value.cached ? {} : { latency: Date.now() - startedAt }),
+        ...(usageKind ? { kind: usageKind } : {}),
+      })
       return { reply: outcome.value.reply, cached: outcome.value.cached }
     }
 
@@ -3431,8 +3467,9 @@ export default Plugin.define({
       state: string,
       signal?: AbortSignal,
       sessionID?: string,
+      usageKind?: SidebarUsageKind,
     ): Promise<{ answers?: Record<string, { noul?: number }>; cached: boolean }> => {
-      const { reply, cached } = await cachedJudge(questions, state, signal, sessionID)
+      const { reply, cached } = await cachedJudge(questions, state, signal, sessionID, false, usageKind)
       return { ...(reply as object), cached } as { answers?: Record<string, { noul?: number }>; cached: boolean }
     }
 
@@ -3716,6 +3753,14 @@ export default Plugin.define({
             entryRefs: async (): Promise<{ refs: string[] }> => ({
               refs: [...registeredEntryRefs.entries()].map(([key, ref]) => `${key}|${ref.key}`),
             }),
+            // The resolved TUI-relevant options: the host hands plugin entry
+            // options to the server half only, so the TUI half reads them
+            // here. The TUI re-parses with the same pure parsers; a missing
+            // or failing call degrades to the defaults on its side.
+            tuiOptions: async (): Promise<DecisionTuiOptions> => ({
+              sidebar: sidebarOption,
+              toasts: tuiToastFilters,
+            }),
             // One read-only snapshot for the /decision-status panel: deployment
             // health for the effective decision model, the picker candidates,
             // enabled features, and both routing pools (computed on demand).
@@ -3818,15 +3863,16 @@ export default Plugin.define({
                 )
               }
               const host = (await hostClientUA())?.replace(/^opencode\//, "")
-              const expiresAt = LAST_AUTH?.expiresAt
+              const lastAuth = LAST_AUTH_STATE.auth
+              const expiresAt = lastAuth?.expiresAt
               const expires =
                 expiresAt !== undefined && Number.isFinite(new Date(expiresAt).getTime())
                   ? new Date(expiresAt).toISOString()
                   : undefined
-              const auth: DecisionStatusInfo["auth"] | undefined = LAST_AUTH
+              const auth: DecisionStatusInfo["auth"] | undefined = lastAuth
                 ? {
-                    source: LAST_AUTH.source,
-                    ...(LAST_AUTH.type ? { type: LAST_AUTH.type } : {}),
+                    source: lastAuth.source,
+                    ...(lastAuth.type ? { type: lastAuth.type } : {}),
                     ...(expires ? { expires } : {}),
                   }
                 : undefined
@@ -5448,7 +5494,7 @@ export default Plugin.define({
               ...(sessionID ? { sessionID } : {}),
               action,
               outcome,
-              ...(resources[0] ? { resource: elideMiddle(resources[0], 160, 40) } : {}),
+              ...(resources[0] ? { resource: elideMiddle(redactText(resources[0]).text, 160, 40) } : {}),
               ...(typeof event0.verdict === "string" ? { verdict: event0.verdict } : {}),
               ...(typeof event0.confidence === "number" ? { confidence: event0.confidence } : {}),
               ...(event0.readonly ? { readonly: true } : {}),
@@ -5491,10 +5537,11 @@ export default Plugin.define({
           state: string,
           leanState: string,
           sessionID?: string,
+          usageKind?: SidebarUsageKind,
         ): Promise<{ reply: DecisionReply; latencyMs: number }> => {
           const started = Date.now()
           const attempt = (payload: string): Promise<{ reply: DecisionReply; cached: boolean }> =>
-            cachedJudge(questions, payload, AbortSignal.timeout(approvalsDecisionTimeout), sessionID)
+            cachedJudge(questions, payload, AbortSignal.timeout(approvalsDecisionTimeout), sessionID, false, usageKind)
           try {
             return { reply: (await attempt(state)).reply, latencyMs: Date.now() - started }
           } catch (err) {
@@ -5653,6 +5700,27 @@ export default Plugin.define({
           if (type === "permission.asked") {
             const sessionID = typeof data?.sessionID === "string" ? data.sessionID : ""
             const action = String(data?.action ?? "")
+            const requestID = String(data?.id ?? data?.requestID ?? "")
+            // Sidebar feed: every asked prompt rides the TUI's pending ring
+            // (UI-only, never a transcript row; resource redacted + elided).
+            // This rides the approvals permission bus, which only attaches
+            // while approvals are enabled: with `approvals` off neither
+            // pending rows nor resolutions reach the sidebar; with
+            // `approvals.escalation: false` the bus never attaches, the ring
+            // stays empty, and the sidebar degrades to resolutions-only
+            // (the approval-hook stats, not this bus).
+            if (requestID) {
+              const resources = Array.isArray(data?.resources)
+                ? data.resources.map((item: unknown) => String(item ?? "")).filter((item: string) => item !== "")
+                : []
+              emitDecisionEvent("permission", {
+                phase: "asked",
+                requestID,
+                ...(sessionID ? { sessionID } : {}),
+                action,
+                ...(resources[0] ? { resource: elideMiddle(redactText(resources[0]).text, 160, 40) } : {}),
+              })
+            }
             // Mirror takeWaiver: the sole waiver is usable with or without an
             // event session, and one pending session-scoped waiver is usable
             // when the event omits its session. Several always fail closed.
@@ -5672,7 +5740,6 @@ export default Plugin.define({
             const hashes = (data.resources as unknown[])
               .map((item) => escHash(action, String(item ?? "")))
             if (!hashes.includes(waiver.hash)) return
-            const requestID = String(data?.id ?? data?.requestID ?? "")
             // Linking under "" would let any later unidentified reply mint
             // grants from this one.
             if (!requestID) return
@@ -5688,6 +5755,11 @@ export default Plugin.define({
           }
           if (type !== "permission.replied") return
           const requestID = String(data?.requestID ?? "")
+          // Sidebar feed: resolve the pending ring entry (UI-only). The reply
+          // value stays server-side; the ring only needs the resolution.
+          if (requestID) {
+            emitDecisionEvent("permission", { phase: "replied", requestID })
+          }
           const link = pendingReplies.get(requestID)
           pendingReplies.delete(requestID)
           if (!link) return
@@ -6182,6 +6254,7 @@ export default Plugin.define({
               state,
               leanState,
               event.sessionID,
+              sidebarKindOf(action),
             )
             const answers = (reply as any).answers ?? {}
             const scores = {
@@ -6373,7 +6446,7 @@ export default Plugin.define({
               // session-bound: a screened result judged with the calling
               // session's /decision-models pin, not the process chain.
               judge: (questions, state, signal) =>
-                cachedJudgeReply(questions, state, signal, event?.sessionID),
+                cachedJudgeReply(questions, state, signal, event?.sessionID, sidebarKindOf(tool)),
               scrub: redactText,
             },
             sample,
@@ -6831,6 +6904,11 @@ export default Plugin.define({
             try {
               if (!target) throw new Error("usage: /decision-screen <http(s) url | file path>")
               let label = target
+              // The event payload rides the audit ring and the sidebar's
+              // verdict stream: redact and elide the target so neither ever
+              // sees a raw secret or an uncapped string (the synthetic row
+              // below is the user's own command echo and keeps the target).
+              const safeLabel = elideMiddle(redactText(target || "decision-screen").text, 160, 40)
               let sample: string
               if (/^https?:\/\//.test(target)) {
                 sample = (await (await fetch(target, { signal: AbortSignal.timeout(15_000) })).text()).slice(0, 12000)
@@ -6851,8 +6929,8 @@ export default Plugin.define({
               emitDecisionEvent("screen", {
                 ...(typeof sessionID === "string" ? { sessionID } : {}),
                 tool: "decision-screen",
-                label,
-                call: label,
+                label: safeLabel,
+                call: safeLabel,
                 verdict,
                 ...(typeof junk === "number" ? { junk } : {}),
                 ...(typeof injection === "number" ? { injection } : {}),
@@ -6866,12 +6944,17 @@ export default Plugin.define({
                 text: `[decision-screen] ${label}: junk=${fmt(junk)} injection=${fmt(injection)} secret=${fmt(secret)} → ${verdict}`,
               })
             } catch (err: any) {
+              // One redacted+elided target for label and call: the event
+              // rides the audit ring and toasts, and an error message can
+              // embed the target/path - redact and elide it too.
+              const safeTarget = elideMiddle(redactText(String(target || "decision-screen")).text, 160, 40)
               emitDecisionEvent("screen", {
                 ...(typeof sessionID === "string" ? { sessionID } : {}),
                 tool: "decision-screen",
-                label: target || "decision-screen",
+                label: safeTarget,
+                call: safeTarget,
                 verdict: "error",
-                note: String(err?.message ?? err),
+                note: elideMiddle(redactText(String(err?.message ?? err)).text, 160, 40),
               })
               await (ctx as any).session.synthetic({
                 sessionID,

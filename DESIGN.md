@@ -704,6 +704,16 @@ reproduction, not a call.) A variant-only `model-switched` row becomes an
 `effort` control part in the host's LLM stream, which carries no text, so
 dropping it from a text tail is faithful.
 
+## Decision sidebar: opt-in, UI-only, pure renderer
+
+The decision sidebar (`sidebar` option, off by default; `true` or `{ "enabled": true }` opts in) is a read-only, session-scoped summary in the host's `sidebar.content` slot: health/model, pinned usage stats, route, pending approvals, and a judged feed. Three boundaries define it.
+
+**Opt-in, resolved server-side.** The host hands plugin entry options to the server half only - the TUI half's `context.options` is empty - so the server parses `sidebar` (and `toasts`) with the pure parsers in logic.ts and delivers the resolved values over the decision-config rpc (`tuiOptions`); the TUI re-parses them with the same parsers and gates BEFORE wiring: with the option off, `tui.ts` registers no slot claim and wires no sidebar stores, ring, or refresh timer - a test pins that nothing sidebar-shaped is created. Fail closed: no rpc surface, a failing call, or a malformed answer degrades to off. The `permission` (asked/replied) and `usage` events remain emitted unconditionally - no option gating is added around them, since a cheap UI-only emit should not depend on one TUI surface's config.
+
+**Pure renderer.** `sidebar.tsx` reads the event-fed stores and renders; `tui.ts` owns every subscription and the writes to the event-fed stores (the pending ring, the judged feed, the usage totals). The one piece of state the sidebar writes itself is the section collapse toggle. These are memory stores - nothing persists, a restart starts them empty. The sidebar module never imports `./rpc` (the route store handle is passed in through the wiring). `wiring.onSession` is the sanctioned render→scheduler bridge: guarded by closure state (`lastSession`) so `tui.ts` refreshes the status snapshot once per session change, not per render (debounced; a refresh arriving mid-fetch is queued, not dropped).
+
+**No new transcript or audit writes.** The feed mirrors the audit ring's `screen` and `approval` events, projected to the call/resource only - verdict scores and resolution reason tags stay in the audit panel. A short-circuited resolution (no answered judgment) renders with a muted bullet only when quiet (an ok/info tone); gates, judgment-fail fallbacks, and failed screens keep their warn/error color. The kind counters count judged calls only - answered screen verdicts plus approval resolutions that rode a judgment - and are fed by the `usage` event, whose TUI handler is the sole writer of the usage totals. Usage and permission events ride the existing `decision-config` RPC event channel. Fail-closed throughout: a malformed or missing snapshot renders nothing rather than guessing, and secrets are redacted before they reach the slot. The health verdict is process-wide, so its row renders from the latest snapshot regardless of which session it was fetched for.
+
 ## Score criteria: the deployment shapes score questions
 
 Judged screening worked against the baked Console deployment for a long

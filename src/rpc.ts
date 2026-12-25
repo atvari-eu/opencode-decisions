@@ -15,6 +15,8 @@
 // "method" property names are local: descriptor ids must not collide across
 // plugins, so "decision-config" stays decision-specific.
 
+import type { RouteStoreView, ToastFilters } from "./logic"
+
 export const DECISION_RPC_ID = "decision-config"
 
 /** What describe(sessionID?) returns: the base chain model, the session's
@@ -30,6 +32,19 @@ export interface DecisionModelsInfo {
 export interface DecisionSetResult {
   ok: boolean
   message?: string
+}
+
+/** What tuiOptions() returns: the plugin entry options the TUI half needs,
+ * parsed by the server half with the pure parsers in logic.ts - the host
+ * hands entry options to the server only, so the TUI half cannot read them
+ * from its own (empty) context.options. The TUI re-parses the values with
+ * the same parsers, so a malformed answer degrades to the defaults. */
+export interface DecisionTuiOptions {
+  sidebar: boolean
+  /** Per-event toast floors, parsed by the server half with logic.ts's
+   * parseToastFilters (keys are toast events; values are severity names,
+   * `true`, or `false`). Empty when unconfigured. */
+  toasts: ToastFilters
 }
 
 /** One registered routing entry's pool as /decision-status shows it: what the
@@ -179,6 +194,11 @@ export interface DecisionScreenEvent {
 
 const STRING = { type: "string" }
 const NUMBER = { type: "number" }
+/** A parsed toast floor: a severity name, `true` (every severity), or
+ * `false` (never). The server only ever sends parsed values. */
+const TOAST_FILTER_VALUE = {
+  anyOf: [{ type: "boolean" }, { type: "string", enum: ["info", "success", "warning", "error"] }],
+}
 
 const methods = {
   describe: {
@@ -228,8 +248,9 @@ const methods = {
       additionalProperties: false,
     },
     output: {
+      // DecisionSetResult like `set`: ok=false carries the fault message.
       type: "object",
-      properties: { ok: { type: "boolean" } },
+      properties: { ok: { type: "boolean" }, message: STRING },
       required: ["ok"],
       additionalProperties: false,
     },
@@ -278,6 +299,8 @@ const methods = {
           type: "object",
           properties: {
             ok: { type: "boolean" },
+            serving: STRING,
+            primaryChecked: { type: "boolean" },
             fault: STRING,
             events: { type: "boolean" },
             checkedAt: STRING,
@@ -375,6 +398,32 @@ const methods = {
       type: "object",
       properties: { refs: { type: "array", items: STRING } },
       required: ["refs"],
+      additionalProperties: false,
+    },
+  },
+  /** The resolved TUI-relevant options (`sidebar`, `toasts`), parsed by the
+   * server half: the host hands plugin entry options to the server only, so
+   * the TUI half reads them here instead of from its empty context.options. */
+  tuiOptions: {
+    input: { type: "object", properties: {}, additionalProperties: false },
+    output: {
+      type: "object",
+      properties: {
+        sidebar: { type: "boolean" },
+        toasts: {
+          type: "object",
+          properties: {
+            screen: TOAST_FILTER_VALUE,
+            error: TOAST_FILTER_VALUE,
+            config: TOAST_FILTER_VALUE,
+            warning: TOAST_FILTER_VALUE,
+            scrub: TOAST_FILTER_VALUE,
+            approval: TOAST_FILTER_VALUE,
+          },
+          additionalProperties: false,
+        },
+      },
+      required: ["sidebar", "toasts"],
       additionalProperties: false,
     },
   },
@@ -488,9 +537,44 @@ const events = {
         resource: STRING,
         verdict: STRING,
         confidence: NUMBER,
+        // The read-only fast path marker: the TUI's audit panel labels it
+        // "read-only fast-path (no judgment)" from this field.
+        readonly: { type: "boolean" },
         reason: STRING,
       },
       required: ["action", "outcome"],
+      additionalProperties: false,
+    },
+  },
+  /** UI-only pending-permission ring feed for the decision sidebar: the host
+   * asked a prompt (`phase: "asked"`, action plus the redacted, elided
+   * resource) or answered it (`phase: "replied"`). Resolution outcomes stay on
+   * the `approval` event; nothing here is a transcript row. */
+  permission: {
+    schema: {
+      type: "object",
+      properties: {
+        phase: { type: "string", enum: ["asked", "replied"] },
+        requestID: STRING,
+        sessionID: STRING,
+        action: STRING,
+        resource: STRING,
+      },
+      required: ["phase", "requestID"],
+      additionalProperties: false,
+    },
+  },
+  /** UI-only usage feed for the decision sidebar: one judgment served per
+   * event (a cache hit is a judgment too), latency riding fresh calls only.
+   * Totals accumulate TUI-side in a memory store; nothing here persists. */
+  usage: {
+    schema: {
+      type: "object",
+      properties: {
+        sessionID: STRING,
+        latency: NUMBER,
+        kind: { type: "string", enum: ["shell", "file", "other"] },
+      },
       additionalProperties: false,
     },
   },
@@ -607,8 +691,9 @@ export const DECISION_RECENT_STORE_KEY = "decision-model-recent"
 // TUI-local view of the concrete model serving each routed session. Filled by
 // the server's `route` event; the footer reads it instead of native
 // model-switched rows, which now only appear when routing changes provider.
-export interface DecisionRouteStore {
-  sessions?: Record<string, { model: string; variant?: string; entry?: string }>
+// The session-entry shape is the shared host-free RouteStoreView (logic.ts),
+// which the sidebar reads too; entryRefs is this store's addition.
+export interface DecisionRouteStore extends RouteStoreView {
   /** Registered routing-entry refs from the server's `entries` event, keyed
    * `providerID/modelID` → entry key. Lets the footer label a parked session
    * before any route event arrives. */

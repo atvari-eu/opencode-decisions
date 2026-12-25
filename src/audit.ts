@@ -28,6 +28,16 @@ export interface AuditEntry {
   call?: string
   /** Screen-only anomaly preview; redacted and capped. Pass rows omit it. */
   preview?: string
+  /** Approval-only bare resource (the feed's subject); the audit panel's
+   * `detail` keeps the "(no judgment)" tag suffix, the feed uses this. */
+  resource?: string
+  /** Authoritative: did an answered judgment serve this row? A screen verdict
+   * that is not `error`, an approval resolution that carries the verdict.
+   * Every short-circuit path (read-only fast-path, rules, grants, nested,
+   * gates, policy fallbacks after a failed judgment) and every non-judgment
+   * kind resolves to false. The sidebar feed mutes only un-judged ok/info
+   * rows on this flag. */
+  judged: boolean
 }
 
 export const AUDIT_STORE_KEY = "decision-audit"
@@ -76,6 +86,8 @@ export function auditEntryOf(
   let detail = ""
   let call = ""
   let preview = ""
+  let resourceOut = ""
+  let judged = false
   switch (kind) {
     case "screen": {
       const tool =
@@ -96,6 +108,7 @@ export function auditEntryOf(
       summary = `${verdict}: ${label} — ${scores}`
       decision = verdict
       subject = tool
+      judged = typeof data.verdict === "string" && data.verdict !== "error"
       tone = verdict === "unsafe" || verdict === "error" ? "error" : verdict === "flagged" ? "warn" : "ok"
       break
     }
@@ -179,6 +192,8 @@ export function auditEntryOf(
                 ? `${outcome}/waiver`
                 : outcome
       subject = action
+      resourceOut = resource
+      judged = typeof data.verdict === "string" && data.verdict.length > 0
       detail = how ? [resource, `${how} (no judgment)`].filter(Boolean).join(" · ") : resource
       summary = how
         ? `${decision}: ${action}${resource ? ` ${resource}` : ""} — ${how}`
@@ -199,7 +214,9 @@ export function auditEntryOf(
     ...(call ? { call } : {}),
     ...(preview ? { preview } : {}),
     ...(sessionID ? { sessionID } : {}),
+    ...(resourceOut ? { resource: resourceOut } : {}),
     tone,
+    judged,
   }
 }
 

@@ -1,5 +1,16 @@
 import { describe, expect, mock, test } from "bun:test"
-import { DECISION_MODEL_STORE_KEY, DECISION_RPC_ID, decisionRpcClientOf, makeDecisionRpc } from "../src/rpc"
+import {
+  DECISION_MODEL_STORE_KEY,
+  DECISION_RPC_ID,
+  decisionRpcClientOf,
+  makeDecisionRpc,
+  type DecisionModelsInfo,
+  type DecisionScreenEvent,
+  type DecisionSetResult,
+  type DecisionStatusInfo,
+  type DecisionTuiOptions,
+} from "../src/rpc"
+import { TOAST_EVENTS } from "../src/logic"
 
 // Deterministic host shapes for the dynamic "@opencode/plugin/rpc" import:
 // one test mocks the Rpc.define passthrough, another mocks a module without
@@ -21,6 +32,11 @@ describe("makeDecisionRpc", () => {
     expect(definition.methods.reset.input.required).toEqual(["sessionID"])
     expect(definition.methods.configFault).toBeDefined()
     expect(definition.methods.status).toBeDefined()
+    // The resolved-options channel the TUI half reads (server parses entry
+    // options; the host hands them to the server only).
+    expect(definition.methods.tuiOptions).toBeDefined()
+    expect(definition.methods.tuiOptions.output.required).toEqual(["sidebar", "toasts"])
+    expect(definition.methods.tuiOptions.output.properties.sidebar.type).toBe("boolean")
     expect(definition.methods.status.output.required).toContain("pools")
     const poolSchema = definition.methods.status.output.properties.pools.items
     expect(poolSchema.properties.name).toBeDefined()
@@ -141,6 +157,191 @@ describe("decisionRpcClientOf", () => {
         },
       }),
     ).toBeUndefined()
+  })
+})
+
+// Wire contract: the deployment validates outputs against the descriptor's
+// JSON Schema and strips undeclared keys, so every field the server emits
+// must be declared (health.serving/primaryChecked once were, and the TUI
+// never saw them). The fixtures below enumerate the full emitted shape of
+// each method/event - typed against the rpc.ts interfaces where they exist
+// (the typecheck gate keeps them aligned with the TS types), static
+// enumerations of the server emit sites for the event payloads. The walker
+// fails on any fixture key the schema does not declare: the strip
+// direction. Host-free and pure - no server, no client, no timers.
+const STATUS_EMITTED: DecisionStatusInfo = {
+  provider: "opencode",
+  endpoint: "https://example/v1",
+  model: "opencode/jev-1.13-free",
+  pick: "opencode/jev-1.13-free",
+  catalog: "live",
+  version: "0.1.0",
+  host: "2.5.1",
+  session: {
+    model: "anthropic/claude",
+    routing: "model + effort",
+    routed: "anthropic/claude#high",
+    entry: "auto",
+    entryTitle: "Auto (Decision)",
+    agent: "build",
+    profile: "build",
+  },
+  auth: { source: "registry", type: "key", expires: "2026-01-01T00:00:00.000Z" },
+  health: {
+    ok: true,
+    serving: "opencode/jev-1.13-free",
+    primaryChecked: true,
+    fault: "deployment not checked yet",
+    events: true,
+    checkedAt: "2026-01-01T00:00:00.000Z",
+  },
+  models: [{ id: "opencode/jev-1.13-free", fault: "f", group: "g" }],
+  features: [{ name: "screen", state: "on" }],
+  pools: [
+    {
+      id: "auto",
+      review: false,
+      name: "Auto",
+      shape: "1 popular + 1 value",
+      enabled: true,
+      explicit: [],
+      sourced: [],
+      excluded: [],
+      usable: [],
+      fallback: "anthropic/claude",
+      reason: "none",
+    },
+  ],
+  ranking: {
+    source: "live",
+    cheap: [],
+    popular: [],
+    strong: [],
+    value: [],
+    routes: [{ route: "Auto", review: false, models: [] }],
+    consentBlocked: [],
+    disjoint: false,
+  },
+}
+const DESCRIBE_EMITTED: DecisionModelsInfo = {
+  base: "opencode/jev-1.13-free",
+  pick: "opencode/jev-1.13-free",
+  models: [{ id: "x", name: "X", fault: "f", group: "g" }],
+}
+const SET_RESET_EMITTED: DecisionSetResult = { ok: false, message: "missing sessionID" }
+const CONFIG_FAULT_EMITTED = { fault: { fingerprint: "fp", message: "m", at: "2026-01-01T00:00:00.000Z" } }
+const ENTRY_REFS_EMITTED = { refs: ["a/b|k"] }
+const TUI_OPTIONS_EMITTED: DecisionTuiOptions = {
+  sidebar: true,
+  toasts: { screen: true, error: false, config: "info", warning: "warning", scrub: "success", approval: true },
+}
+const SCREEN_EMITTED: DecisionScreenEvent = {
+  sessionID: "s1",
+  tool: "webfetch",
+  label: "webfetch",
+  verdict: "flagged",
+  junk: 0.1,
+  injection: 0.2,
+  secret: 0.3,
+  note: "n",
+  call: "c",
+  preview: "p",
+}
+const ROUTE_EMITTED = { sessionID: "s1", model: "p/m", variant: "high", entry: "auto" }
+const ENTRIES_EMITTED = { refs: ["a/b|k"] }
+const ERROR_EMITTED = { sessionID: "s1", message: "m" }
+const CONFIG_EMITTED = { message: "m", fingerprint: "fp" }
+const WARNING_EMITTED = { sessionID: "s1", message: "m" }
+const SCRUB_EMITTED = { sessionID: "s1", kind: "tool", tool: "bash", hits: 2 }
+const APPROVAL_EMITTED = {
+  sessionID: "s1",
+  action: "shell",
+  outcome: "allow",
+  resource: "git status",
+  verdict: "v",
+  confidence: 0.9,
+  readonly: true,
+  reason: "rule-allow",
+}
+const PERMISSION_EMITTED = { phase: "asked", requestID: "r1", sessionID: "s1", action: "shell", resource: "git status" }
+const USAGE_EMITTED = { sessionID: "s1", latency: 120, kind: "shell" }
+
+/** Fails when a fixture key is not declared by an `additionalProperties:
+ * false` schema along its path - the wire-strip direction. Recurses through
+ * nested objects and array items. */
+function assertEmittedShape(schema: any, value: any, path: string): void {
+  if (value === null || typeof value !== "object") return
+  if (Array.isArray(value)) {
+    if (schema?.items) for (const item of value) assertEmittedShape(schema.items, item, `${path}[]`)
+    return
+  }
+  const props: Record<string, any> = schema?.properties ?? {}
+  if (schema?.additionalProperties === false) {
+    const declared = Object.keys(props)
+    for (const key of Object.keys(value)) {
+      expect(declared, `undeclared key "${path}.${key}" would be stripped on the wire`).toContain(key)
+    }
+  }
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    const sub =
+      props[key] ?? (schema?.additionalProperties && typeof schema.additionalProperties === "object" ? schema.additionalProperties : undefined)
+    if (sub) assertEmittedShape(sub, child, `${path}.${key}`)
+  }
+}
+
+describe("wire contract: emitted shapes stay declared", () => {
+  test("the status output declares every emitted field, health included", async () => {
+    const definition: any = await makeDecisionRpc()
+    assertEmittedShape(definition.methods.status.output, STATUS_EMITTED, "status")
+    // The runtime-confirmed regression: health's serving/primaryChecked.
+    const health = definition.methods.status.output.properties.health.properties
+    for (const key of ["ok", "serving", "primaryChecked", "fault", "events", "checkedAt"]) {
+      expect(Object.keys(health), `health.${key} missing from the wire schema`).toContain(key)
+    }
+    // The conditionally emitted top-level optional fields.
+    for (const key of ["pick", "version", "host", "session", "auth", "ranking"]) {
+      expect(definition.methods.status.output.properties[key], `status.${key} missing`).toBeDefined()
+    }
+  })
+
+  test("every method output schema covers its emitted shape", async () => {
+    const definition: any = await makeDecisionRpc()
+    assertEmittedShape(definition.methods.describe.output, DESCRIBE_EMITTED, "describe")
+    assertEmittedShape(definition.methods.set.output, SET_RESET_EMITTED, "set")
+    assertEmittedShape(definition.methods.reset.output, SET_RESET_EMITTED, "reset")
+    assertEmittedShape(definition.methods.configFault.output, CONFIG_FAULT_EMITTED, "configFault")
+    assertEmittedShape(definition.methods.entryRefs.output, ENTRY_REFS_EMITTED, "entryRefs")
+    assertEmittedShape(definition.methods.tuiOptions.output, TUI_OPTIONS_EMITTED, "tuiOptions")
+  })
+
+  test("every event schema covers its emitted shape", async () => {
+    const definition: any = await makeDecisionRpc()
+    const cases: Array<[string, unknown]> = [
+      ["screen", SCREEN_EMITTED],
+      ["route", ROUTE_EMITTED],
+      ["entries", ENTRIES_EMITTED],
+      ["error", ERROR_EMITTED],
+      ["config", CONFIG_EMITTED],
+      ["warning", WARNING_EMITTED],
+      ["scrub", SCRUB_EMITTED],
+      ["approval", APPROVAL_EMITTED],
+      ["permission", PERMISSION_EMITTED],
+      ["usage", USAGE_EMITTED],
+    ]
+    for (const [name, emitted] of cases) {
+      const schema = definition.events?.[name]?.schema
+      expect(schema, `event "${name}" has no schema`).toBeDefined()
+      assertEmittedShape(schema, emitted, name)
+    }
+  })
+
+  test("the tuiOptions toast schema declares exactly TOAST_EVENTS", async () => {
+    const definition: any = await makeDecisionRpc()
+    const toasts = definition.methods?.tuiOptions?.output?.properties?.toasts
+    expect(toasts).toBeDefined()
+    // The wire schema's toast property set equals the parser's event set: a
+    // new toast event without a schema key would be stripped on the wire.
+    expect(Object.keys(toasts.properties).sort()).toEqual([...TOAST_EVENTS].sort())
   })
 })
 

@@ -34,6 +34,7 @@ mock.module("../src/models-dialog.tsx", () => ({
 const noopModule = { default: { id: "stub", setup: async () => async () => {} } }
 mock.module("../src/audit-panel.tsx", () => noopModule)
 mock.module("../src/footer-marker.tsx", () => noopModule)
+mock.module("../src/sidebar.tsx", () => noopModule)
 mock.module("../src/status-panel.tsx", () => ({
   default: { id: "stub.status", setup: async () => async () => {} },
   statusRefresh: { current: undefined },

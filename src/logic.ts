@@ -8,6 +8,15 @@
 
 import { createHash } from "node:crypto"
 import fuzzysort from "fuzzysort"
+import type { AuditEntry, AuditTone } from "./audit"
+
+/** Host-free view of the routing store's session entries: the concrete
+ * model/effort serving each routed session. rpc.ts's DecisionRouteStore and
+ * the sidebar both reference this single shape (the sidebar never imports
+ * ./rpc, so it cannot reach the store type there). */
+export interface RouteStoreView {
+  sessions?: Record<string, { model: string; variant?: string; entry?: string }>
+}
 
 // ---------------------------------------------------------------------------
 // Feature toggles that are on unless the operator opts out
@@ -7880,6 +7889,453 @@ export function questionAnswerState(tail: string, prompts: QuestionPrompt[]): st
     return `[question ${i + 1}]\n${header}Prompt: ${prompt.question}\nOptions:\n${options}${prompt.multiple ? "\n(Multiple options may be selected)" : ""}`
   })
   return `Conversation tail:\n${tail || "(none)"}\n\n${blocks.join("\n\n")}`
+}
+
+// ---------------------------------------------------------------------------
+// decision sidebar: pending-permission ring, verdict rows, usage totals
+// (host-free helpers behind src/sidebar.tsx and the tui.ts wiring)
+// ---------------------------------------------------------------------------
+
+/** The `sidebar` option: the sidebar is opt-in, off by default. Only `true`
+ * or `{ enabled: true }` turns it on; every other value - omission, `false`,
+ * `{}`, invalid shapes - stays off. The object form's `enabled` carries the
+ * sibling options' meaning; absent means the feature default, which here is
+ * off (the inverse of `enabledByDefault`). */
+export function parseSidebarEnabled(raw: unknown): boolean {
+  if (raw === true) return true
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return (raw as Record<string, unknown>).enabled === true
+  }
+  return false
+}
+
+/** One host permission prompt waiting for an answer, as the sidebar's ring
+ * sees it. `resource` is redacted and elided server-side before it rides the
+ * event - never raw. */
+export interface SidebarPendingEntry {
+  requestID: string
+  /** "" when the host event omitted its session; never matches a sidebar
+   * session, so it renders nowhere (fail-closed) until TTL drops it. */
+  sessionID: string
+  action: string
+  resource: string
+  /** Arrival time, ms since epoch. */
+  at: number
+}
+
+/** The ring's store shape (a TUI memory store: nothing persists). */
+export interface SidebarPendingStore {
+  entries: SidebarPendingEntry[]
+}
+
+export const SIDEBAR_PENDING_STORE_KEY = "decision-sidebar-pending"
+export const SIDEBAR_COLLAPSE_STORE_KEY = "decision-sidebar-collapse"
+export const SIDEBAR_USAGE_STORE_KEY = "decision-sidebar-usage"
+export const SIDEBAR_FEED_STORE_KEY = "decision-sidebar-feed"
+
+/** Ring bounds: a missed `permission.replied` expires by TTL, and the cap
+ * keeps a chatty host from growing the ring. Both bounded by construction. */
+export const SIDEBAR_PENDING_CAP = 20
+export const SIDEBAR_PENDING_TTL_MS = 30 * 60_000
+/** Judged-feed bounds: the ring keeps the newest resolutions (a session that
+ * judges a lot never grows it), the sidebar renders the newest few. */
+export const SIDEBAR_FEED_CAP = 20
+export const SIDEBAR_FEED_ROWS = 5
+
+/** Adds one pending prompt: a re-ask of the same requestID replaces the
+ * older entry, newest stays last, and the ring never exceeds the cap. */
+export function pendingRingAdd(
+  entries: readonly SidebarPendingEntry[],
+  entry: SidebarPendingEntry,
+  cap = SIDEBAR_PENDING_CAP,
+): SidebarPendingEntry[] {
+  const rest = entries.filter((item) => item.requestID !== entry.requestID)
+  const next = [...rest, entry]
+  return next.length > cap ? next.slice(next.length - cap) : next
+}
+
+/** Drops expired entries; an entry is visible while `now - at < ttlMs`. A
+ * missed reply expires here rather than lingering forever. */
+export function pendingRingPrune(
+  entries: readonly SidebarPendingEntry[],
+  now: number,
+  ttlMs = SIDEBAR_PENDING_TTL_MS,
+): SidebarPendingEntry[] {
+  return entries.filter((item) => now - item.at < ttlMs)
+}
+
+/** Removes the entry a `permission.replied` resolved. */
+export function pendingRingRemove(
+  entries: readonly SidebarPendingEntry[],
+  requestID: string,
+): SidebarPendingEntry[] {
+  return entries.filter((item) => item.requestID !== requestID)
+}
+
+/** When the oldest live entry expires, ms since epoch; undefined when every
+ * entry is expired or the ring is empty. Drives the one-shot prune timer so a
+ * missed reply clears on schedule even when no further feed event arrives. */
+export function pendingRingNextPruneAt(
+  entries: readonly SidebarPendingEntry[],
+  now: number,
+  ttlMs = SIDEBAR_PENDING_TTL_MS,
+): number | undefined {
+  let earliest: number | undefined
+  for (const item of entries) {
+    if (now - item.at >= ttlMs) continue
+    const expiry = item.at + ttlMs
+    if (earliest === undefined || expiry < earliest) earliest = expiry
+  }
+  return earliest
+}
+
+/** Small grace so the timer fires just past expiry (a timer landing exactly
+ * on the boundary could still see `now - at < ttlMs`). */
+export const PENDING_PRUNE_GRACE_MS = 25
+
+/** Injectable seams for the pending-ring timer (host-free tests drive a fake
+ * clock and a fake scheduler). */
+export interface PendingRingDeps {
+  read: () => readonly SidebarPendingEntry[]
+  write: (entries: SidebarPendingEntry[]) => void
+  now: () => number
+  /** Returns the timer handle `clear` receives; may be anything. */
+  schedule: (delayMs: number, fire: () => void) => unknown
+  clear: (handle: unknown) => void
+}
+
+/** The pending ring as tui.ts drives it: every write prunes expired entries
+ * and (re)schedules a one-shot prune for the oldest live entry's expiry, so a
+ * missed `permission.replied` clears on schedule without waiting for the next
+ * feed event. `dispose` cancels a pending timer. */
+export function createPendingRing(deps: PendingRingDeps): {
+  add: (entry: SidebarPendingEntry) => void
+  remove: (requestID: string) => void
+  dispose: () => void
+} {
+  let timer: unknown
+  const reschedule = (): void => {
+    deps.clear(timer)
+    timer = undefined
+    const next = pendingRingNextPruneAt(deps.read(), deps.now())
+    if (next === undefined) return
+    const delay = Math.max(0, next - deps.now()) + PENDING_PRUNE_GRACE_MS
+    timer = deps.schedule(delay, () => {
+      timer = undefined
+      deps.write(pendingRingPrune(deps.read(), deps.now()))
+      reschedule()
+    })
+  }
+  return {
+    add: (entry) => {
+      deps.write(pendingRingPrune(pendingRingAdd(deps.read(), entry), deps.now()))
+      reschedule()
+    },
+    remove: (requestID) => {
+      deps.write(pendingRingPrune(pendingRingRemove(deps.read(), requestID), deps.now()))
+      reschedule()
+    },
+    dispose: () => {
+      deps.clear(timer)
+      timer = undefined
+    },
+  }
+}
+
+/** One judged-feed entry: a screen verdict or an approval resolution,
+ * projected from its audit entry. UI-only (memory ring): the row is one line
+ * - the label (tool/action) plus the detail (redacted, elided call/resource)
+ * - and the tone (the verdict/outcome) is the colored bullet; nothing else
+ * rides the row. */
+export interface SidebarFeedEntry {
+  sessionID?: string
+  tone: AuditTone
+  /** The tool (screen) or action (approval); with `subject` it feeds
+   * sidebarCallLabel into the rendered row label. */
+  action: string
+  /** The screened call (screen) or the bare resource (approval); absent when
+   * there is none, leaving the bare action as the label. */
+  subject?: string
+  /** Did an answered judgment serve this row? The renderer mutes only
+   * un-judged ok/info rows on this flag (warn/error stay, for gates,
+   * judgment-fail fallbacks, and screen errors). */
+  judged: boolean
+}
+
+/** The feed ring's store shape (a TUI memory store: nothing persists). */
+export interface SidebarFeedStore {
+  entries: SidebarFeedEntry[]
+}
+
+/** Adds one feed entry newest-last, keeping the newest `cap`. */
+export function feedRingAdd(
+  entries: readonly SidebarFeedEntry[],
+  entry: SidebarFeedEntry,
+  cap = SIDEBAR_FEED_CAP,
+): SidebarFeedEntry[] {
+  const next = [...entries, entry]
+  return next.length > cap ? next.slice(next.length - cap) : next
+}
+
+/** The newest feed rows for one session, newest first, capped at `cap` for
+ * rendering. Rows without the session's id are not attributable and never
+ * render. */
+export function sidebarFeedRows(
+  entries: readonly SidebarFeedEntry[],
+  sessionID: string,
+  cap = SIDEBAR_FEED_ROWS,
+): SidebarFeedEntry[] {
+  return entries
+    .filter((entry) => entry.sessionID === sessionID)
+    .slice(-cap)
+    .reverse()
+}
+
+/** The one-line call grammar shared by the pending rows and the judged feed:
+ * "<tool/action>: <subject>" on a single line (the colored bullet carries the
+ * verdict), or the bare action when there is no subject. The renderer elides
+ * the composed label; both inputs are trimmed here. */
+export function sidebarCallLabel(action: string, subject?: string): string {
+  const tool = typeof action === "string" ? action.trim() : ""
+  const sub = typeof subject === "string" ? subject.trim() : ""
+  if (!tool) return sub
+  return sub ? `${tool}: ${sub}` : tool
+}
+
+/** The one judged-feed projection, consumed by tui.ts's recordAudit for the
+ * screen and approval kinds (every other kind returns undefined - it feeds
+ * no feed row). The feed entry carries the tool/action plus the call/resource
+ * and the authoritative `judged` flag from the audit entry; verdict scores,
+ * resolution reason tags, and the "(no judgment)" audit-panel suffix never
+ * ride it (the renderer composes the label via sidebarCallLabel). */
+export function sidebarFeedEntryOf(entry: AuditEntry): SidebarFeedEntry | undefined {
+  if (entry.kind !== "screen" && entry.kind !== "approval") return undefined
+  const action = (typeof entry.subject === "string" ? entry.subject : "").trim()
+  // Fail closed: a row with no action renders as a bare bullet (no label), so
+  // an empty/whitespace action yields no feed row at all.
+  if (!action) return undefined
+  const subject = entry.kind === "screen" ? entry.call : entry.resource
+  return {
+    ...(entry.sessionID ? { sessionID: entry.sessionID } : {}),
+    tone: entry.tone,
+    action,
+    ...(typeof subject === "string" && subject ? { subject } : {}),
+    judged: entry.judged,
+  }
+}
+
+/** The usage block's per-kind classification of a judged call. */
+export type SidebarUsageKind = "shell" | "file" | "other"
+
+/** The bullet tone for a judged-feed row: a quiet short-circuit - no answered
+ * judgment AND an ok/info tone (the read-only fast-path, rules, grants, nested,
+ * waiver allow/ask) - renders muted (undefined); everything else keeps its
+ * verdict tone. A judged row always keeps its tone, and a short-circuited
+ * warn/error (gates, judgment-fail fallbacks) and a failed screen stay colored.
+ * Pure so the mute rule is testable apart from the JSX renderer. */
+export function sidebarFeedRowTone(entry: { judged: boolean; tone: AuditTone }): AuditTone | undefined {
+  return !entry.judged && (entry.tone === "ok" || entry.tone === "info") ? undefined : entry.tone
+}
+
+/** The file tools counted as `file` in the usage block. Everything not shell
+ * and not listed here is `other` (webfetch, task, question, permission, …). */
+const SIDEBAR_FILE_TOOLS: ReadonlySet<string> = new Set([
+  "read",
+  "edit",
+  "write",
+  "multiedit",
+  "glob",
+  "grep",
+])
+
+/** Classifies a tool/action name (a screen event's tool, an approval event's
+ * action) into a usage kind: shell = the shell actions ("shell"/"bash", the
+ * same duality the gate accepts), file = the file tools above, other =
+ * everything else. Case- and whitespace-insensitive; an unknown name is
+ * `other`, never guessed into a bucket. */
+export function sidebarKindOf(tool: string): SidebarUsageKind {
+  const name = typeof tool === "string" ? tool.trim().toLowerCase() : ""
+  if (isShellAction(name)) return "shell"
+  if (SIDEBAR_FILE_TOOLS.has(name)) return "file"
+  return "other"
+}
+
+/** UI-only collapse state for the sidebar's single section (memory store;
+ * absent = expanded, the default). */
+export interface SidebarCollapseState {
+  collapsed: boolean
+}
+
+export function sidebarIsCollapsed(state: SidebarCollapseState | undefined): boolean {
+  return Boolean(state?.collapsed)
+}
+
+/** Pure toggle fold: a new state with the collapse flag flipped. Never
+ * mutates its input. */
+export function sidebarToggleCollapse(state: SidebarCollapseState | undefined): SidebarCollapseState {
+  return { collapsed: !state?.collapsed }
+}
+
+/** The validated health fields behind a status snapshot: the effective model
+ * plus its serving/fault state. Returns null when the snapshot or its health
+ * section is missing or not an object - a stale persisted snapshot (plugin
+ * hot-reloaded under an older shape) must degrade to an omitted sidebar
+ * section, never a throw inside the reactive slot render. */
+export interface SidebarHealthView {
+  effective: string
+  ok: boolean
+  serving: string
+  primaryChecked: boolean | undefined
+  fault: string | undefined
+}
+
+export function sidebarHealthView(snapshot: unknown, effective: unknown): SidebarHealthView | null {
+  if (!snapshot || typeof snapshot !== "object") return null
+  const health = (snapshot as { health?: unknown }).health
+  if (!health || typeof health !== "object") return null
+  const h = health as Record<string, unknown>
+  return {
+    effective: typeof effective === "string" ? effective : "",
+    ok: h.ok === true,
+    serving: typeof h.serving === "string" ? h.serving : "",
+    primaryChecked: typeof h.primaryChecked === "boolean" ? h.primaryChecked : undefined,
+    fault: typeof h.fault === "string" ? h.fault : undefined,
+  }
+}
+
+/** Per-process judgment totals for the sidebar's pinned usage block: the
+ * exact count of judgments served (a cache hit is a judgment too - the
+ * verdict answered) plus a bounded ring of recent FRESH-judgment latencies in
+ * ms (a cache hit spends no model call, so it carries no latency) plus the
+ * cumulative per-kind counts of judged calls. Usage tracks count, latency,
+ * and kind counters only - no token totals. */
+export interface SidebarUsage {
+  judgments: number
+  /** Recent fresh-judgment latencies (ms), newest last, capped. */
+  latencies: number[]
+  /** Cumulative judged-call counts per kind. Counters, not the ring: the
+   * feed ring is capped at 20 and the counts outgrow it. */
+  byKind: Record<SidebarUsageKind, number>
+}
+
+/** Fresh empty usage totals. A factory, not a shared constant: store
+ * implementations may hold the initial value by reference, so a shared object
+ * would alias across stores (one store's writes would leak into another's
+ * initial). */
+export function sidebarUsageEmpty(): SidebarUsage {
+  return { judgments: 0, latencies: [], byKind: { shell: 0, file: 0, other: 0 } }
+}
+
+/** Latency ring bound: the median of the recent calls, not of the process. */
+export const SIDEBAR_LATENCY_CAP = 10
+
+/** The kind counters of a (possibly stale) usage store, degraded to zeros
+ * instead of throwing: a hot-reloaded memory store can carry an older shape
+ * (no byKind at all). */
+function sidebarKindCounts(usage: SidebarUsage | undefined): Record<SidebarUsageKind, number> {
+  const prior =
+    usage && typeof usage === "object" && usage.byKind && typeof usage.byKind === "object"
+      ? (usage.byKind as Record<string, unknown>)
+      : {}
+  const count = (kind: SidebarUsageKind): number => {
+    const value = prior[kind]
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0
+  }
+  return { shell: count("shell"), file: count("file"), other: count("other") }
+}
+
+/** Adds one judgment. `latency` is optional: a judgment whose transport
+ * reported no latency (a cache hit) still counts and leaves the ring
+ * unchanged unless a finite, non-negative value arrives. The kind counters
+ * ride through untouched (they are fed by the screen/approval events, not
+ * the judgment transport). */
+export function usageAdd(usage: SidebarUsage, latency?: number): SidebarUsage {
+  const base = Number.isFinite(usage?.judgments) ? usage.judgments : 0
+  const prior = Array.isArray(usage?.latencies) ? usage.latencies : []
+  const latencies =
+    typeof latency === "number" && Number.isFinite(latency) && latency >= 0
+      ? [...prior, Math.floor(latency)].slice(-SIDEBAR_LATENCY_CAP)
+      : prior
+  return { judgments: base + 1, latencies, byKind: sidebarKindCounts(usage) }
+}
+
+/** Adds one judged call of a kind to the cumulative counters (a screen
+ * verdict or an approval resolution). A stale store (no byKind) degrades to
+ * zeros; the other fields ride through unchanged. Never mutates its input. */
+export function usageKindAdd(usage: SidebarUsage, kind: SidebarUsageKind): SidebarUsage {
+  const base = usage && typeof usage === "object" ? usage : sidebarUsageEmpty()
+  const byKind = sidebarKindCounts(base)
+  byKind[kind] += 1
+  return { ...base, byKind }
+}
+
+/** Median of the recent latencies (ms), or undefined for an empty ring. An
+ * even count averages the two middle values; the median is chosen over the
+ * last call because a single slow judgment should not jump the line. */
+/** The recent fresh-latency stats: the median and the newest entry, both
+ * from one validity filter (a stale store can carry invalid values). Either
+ * is undefined for an empty/invalid ring. The median is chosen over the last
+ * call because a single slow judgment should not jump the line. */
+export function sidebarLatencyStats(latencies: readonly number[]): { median?: number; last?: number } {
+  const values = latencies.filter(
+    (value): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0,
+  )
+  if (values.length === 0) return {}
+  const sorted = [...values].sort((a, b) => a - b)
+  const mid = Math.floor(sorted.length / 2)
+  const median = sorted.length % 2 === 1 ? sorted[mid]! : Math.floor((sorted[mid - 1]! + sorted[mid]!) / 2)
+  return { median, last: values[values.length - 1] }
+}
+
+export function sidebarLatencyMedian(latencies: readonly number[]): number | undefined {
+  return sidebarLatencyStats(latencies).median
+}
+
+/** Coarse latency label: sub-second as `NNNms`, up to a minute as `N.Ns`,
+ * beyond that as `Nm ss`. A non-finite input yields "" so a bad value renders
+ * no stat instead of a bogus one. */
+export function sidebarLatencyLabel(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return ""
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`
+  const minutes = Math.floor(ms / 60_000)
+  return `${minutes}m ${Math.round((ms % 60_000) / 1000)}s`
+}
+
+/** The pinned usage block: line 1 the judgment total, the median of the
+ * recent fresh latencies, and the newest fresh latency (`N judged · med
+ * Xms · last Yms`; the compact `med` token keeps the line narrow enough to
+ * fit without mid-word elision, and both segments drop together until a
+ * fresh latency lands - the ring holds fresh calls only), line 2 the
+ * cumulative per-kind counts in classification order (zero counts stay out) -
+ * but only when there are counted calls beyond shell, so a shell-only session
+ * shows the bare total line. Empty until the first judgment or counted call.
+ * A stale store degrades through the same safe reads as the folds. */
+export function sidebarUsageLines(usage: SidebarUsage | undefined): string[] {
+  const base: SidebarUsage = usage && typeof usage === "object" ? usage : sidebarUsageEmpty()
+  const judgments = Number.isFinite(base.judgments) ? base.judgments : 0
+  const byKind = sidebarKindCounts(base)
+  const total = byKind.shell + byKind.file + byKind.other
+  if (judgments <= 0 && total <= 0) return []
+  const latencies = Array.isArray(base.latencies) ? base.latencies : []
+  const { median, last } = sidebarLatencyStats(latencies)
+  // Compact segment tokens (`med`, not `median`) keep the line narrow enough
+  // to fit the sidebar without mid-word elision; both drop until a fresh
+  // latency lands (the ring holds fresh calls only).
+  const latencyTail =
+    median === undefined || last === undefined
+      ? ""
+      : ` · med ${sidebarLatencyLabel(median)} · last ${sidebarLatencyLabel(last)}`
+  const lines = [`${judgments} judged${latencyTail}`]
+  // The kind line earns its place only with calls beyond shell: a shell-only
+  // session says nothing the usage line does not already say.
+  if (byKind.file > 0 || byKind.other > 0) {
+    const kinds = (["shell", "file", "other"] as const)
+      .filter((kind) => byKind[kind] > 0)
+      .map((kind) => `${kind} (${byKind[kind]})`)
+    lines.push(kinds.join(" "))
+  }
+  return lines
 }
 
 export type QuestionAnswerResult = { answers: string[] } | { reason: string }

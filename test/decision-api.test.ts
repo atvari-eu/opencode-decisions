@@ -159,7 +159,16 @@ async function boot(
   model: string,
   decisions?: (input: any) => Promise<any>,
   decisionModels: any[] = [{ providerID: "vercel", id: "s1-fast", name: "S1 Fast", type: "decision" }],
-  opts: { registry?: any[]; directReply?: (url: string, body: any) => Response } = {},
+  opts: {
+    registry?: any[]
+    directReply?: (url: string, body: any) => Response
+    /** Captured decision-config event emits (UI-only events like `usage`). */
+    events?: Array<{ name: string; data: any }>
+    /** Captured host decision-API inputs, deployment pings included. */
+    hostCalls?: any[]
+    /** Captured decision-config rpc methods (status and friends) once registered. */
+    captureMethods?: Record<string, any>
+  } = {},
 ) {
   const home = mkdtempSync(join(tmpdir(), "decision-decision-api-"))
   SCRATCH.push(home)
@@ -173,6 +182,8 @@ async function boot(
     throw new Error("no network in this test")
   }) as any
   const storage = new Map<string, any>()
+  const eventSink = opts.events
+  const permissionHooks: any[] = []
   const registeredTools: any[] = []
   const noop = () => undefined
   const editor = () => ({ namespace: noop, add: (t: any) => registeredTools.push(t), remove: noop, set: noop, update: noop })
@@ -188,10 +199,22 @@ async function boot(
     tool: { transform, hook: async () => () => undefined },
     model: { list: async () => ({ data: decisionModels }), get: async () => null, transform },
     provider: { list: async () => ({ data: opts.registry ?? [] }), get: async () => null, transform },
-    rpc: { register: async () => ({}) },
+    rpc: {
+      register: async (_definition: unknown, methods: any) => {
+        if (opts.captureMethods) Object.assign(opts.captureMethods, methods)
+        return eventSink
+          ? { events: { emit: async (name: string, data: any) => eventSink.push({ name, data }) } }
+          : {}
+      },
+    },
     session: { hook: async () => () => undefined, get: async () => undefined, context: async () => [] },
     event: { hook: async () => () => undefined, publish: async () => undefined },
-    permission: { hook: async () => () => undefined },
+    permission: {
+      hook: async (_name: string, fn: any) => {
+        permissionHooks.push(fn)
+        return () => undefined
+      },
+    },
     integration: { transform },
     command: { transform },
     agent: { transform },
@@ -211,6 +234,7 @@ async function boot(
       transform,
       generate: {
         decisions: async (input: any) => {
+          opts.hostCalls?.push(input)
           const names = (input?.questions ?? []).map((q: any) => q.name)
           if (names.length === 1 && names[0] === "deploy-check") {
             return { answers: [{ type: "predicate", name: "deploy-check", probability: 1 }] }
@@ -223,6 +247,7 @@ async function boot(
   await (plugin as any).setup(ctx)
   return {
     decide: registeredTools.find((t) => t?.name === "judge"),
+    permissionHooks,
     restoreFetch: () => {
       globalThis.fetch = prevFetch
     },
@@ -261,6 +286,119 @@ describe("host decision transport (fake host)", () => {
       expect(calls[0].model).toEqual({ providerID: "vercel", id: "s1-fast" })
       expect(calls[0].input).toEqual([{ type: "json", value: { text: "hello" } }])
       expect(calls[0].questions.map((q: any) => q.type)).toEqual(["predicate", "choice"])
+    } finally {
+      host.restoreFetch()
+    }
+  })
+
+  test("the usage event rides every judgment served; a cache hit carries no latency", async () => {
+    const events: Array<{ name: string; data: any }> = []
+    const host = await boot(
+      "vercel/s1-fast",
+      async () => ({ answers: [{ type: "predicate", name: "probe", probability: 0.9 }] }),
+      undefined,
+      { events },
+    )
+    try {
+      const input = {
+        summary: "probe",
+        state: { text: "hello" },
+        questions: [{ id: "probe", type: "noul", instructions: "is this greeting?" }],
+      }
+      const execCtx = { sessionID: "ses_usage", signal: AbortSignal.timeout(10_000) }
+      await host.decide.execute(input, execCtx)
+      await host.decide.execute(input, execCtx)
+      const usage = events.filter((e) => e.name === "usage")
+      expect(usage.length).toBe(2)
+      expect(usage[0]?.data.sessionID).toBe("ses_usage")
+      expect(typeof usage[0]?.data.latency).toBe("number")
+      // A cache hit is a judgment served too: the count event rides, the
+      // latency does not (no model call spent).
+      expect(usage[1]?.data.sessionID).toBe("ses_usage")
+      expect(usage[1]?.data.latency).toBeUndefined()
+    } finally {
+      host.restoreFetch()
+    }
+  })
+
+  test("an approvals judgment rides the same funnel: usage event + deployment verify", async () => {
+    const events: Array<{ name: string; data: any }> = []
+    const hostCalls: any[] = []
+    const host = await boot(
+      "vercel/s1-fast",
+      async (input: any) => {
+        const names = (input?.questions ?? []).map((q: any) => q.name)
+        // The approval's noul questions (reversible/serves_task/harmful):
+        // cleanly reversible, not harmful - the bars resolve to allow.
+        return {
+          answers: names.map((name: string) => ({
+            type: "predicate",
+            name,
+            probability: name === "harmful" ? 0.05 : 0.95,
+          })),
+        }
+      },
+      undefined,
+      { events, hostCalls },
+    )
+    try {
+      expect(host.permissionHooks.length).toBeGreaterThan(0)
+      // "edit" is not a read-only request: the fast-path cannot short-circuit
+      // it, so the judgment below actually runs.
+      const event: any = { effect: "ask", action: "edit", resources: ["src/x.ts"], sessionID: "ses_appr" }
+      await host.permissionHooks[0](event)
+      expect(event.effect).toBe("allow")
+      // The judgment served through the shared funnel: one usage event for
+      // this session (fresh call: it carries the latency).
+      const usage = events.filter((e) => e.name === "usage")
+      expect(usage.length).toBe(1)
+      expect(usage[0]?.data.sessionID).toBe("ses_appr")
+      expect(typeof usage[0]?.data.latency).toBe("number")
+      // The deployment verify ran as part of the judgment: the deploy-check
+      // ping - the call that records the verdict - preceded the approval's
+      // own judgment.
+      const pingIndex = hostCalls.findIndex((call) =>
+        (call?.questions ?? []).some((q: any) => q.name === "deploy-check"),
+      )
+      const judgedIndex = hostCalls.findIndex((call) =>
+        (call?.questions ?? []).some((q: any) => q.name === "reversible"),
+      )
+      expect(pingIndex).toBeGreaterThanOrEqual(0)
+      expect(judgedIndex).toBeGreaterThan(pingIndex)
+    } finally {
+      host.restoreFetch()
+    }
+  })
+
+  test("a judged call on a host-served ref records a healthy verdict status reflects", async () => {
+    const methods: Record<string, any> = {}
+    const host = await boot(
+      "omlx/Citadel",
+      async () => ({ answers: [{ type: "predicate", name: "probe", probability: 0.9 }] }),
+      [{ providerID: "omlx", id: "Citadel", name: "Citadel", type: "decision" }],
+      { captureMethods: methods },
+    )
+    try {
+      // A host-served ref defers its setup ping, so health reads "not checked
+      // yet" (ok:false, no primary verdict) before any judgment.
+      const before = await methods.status({})
+      expect(before.health.ok).toBe(false)
+      expect(before.health.primaryChecked).toBe(false)
+      // A successful judgment proves the deployment is serving: the verify ping
+      // records a healthy verdict, and status then reflects ok + serving
+      // (primaryChecked true, no FAULT) instead of staying "not checked yet".
+      await host.decide.execute(
+        {
+          summary: "probe",
+          state: { text: "hello" },
+          questions: [{ id: "probe", type: "noul", instructions: "ok?" }],
+        },
+        { sessionID: "ses_health", signal: AbortSignal.timeout(10_000) },
+      )
+      const after = await methods.status({})
+      expect(after.health.ok).toBe(true)
+      expect(after.health.serving).toBe("omlx/Citadel")
+      expect(after.health.primaryChecked).toBe(true)
     } finally {
       host.restoreFetch()
     }
