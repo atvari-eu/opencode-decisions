@@ -401,4 +401,46 @@ describe("host decision transport (fake host)", () => {
       host.restoreFetch()
     }
   })
+
+  test("a transient host ModelNotFound is retried before failing closed", async () => {
+    let hostCalls = 0
+    const host = await boot("vercel/s1-fast-retry", async () => {
+      hostCalls += 1
+      if (hostCalls <= 2) throw new Error("ModelNotFoundError: Model not found: vercel/s1-fast-retry")
+      return { answers: [{ type: "predicate", name: "probe", probability: 0.73 }] }
+    })
+    try {
+      const result = await host.decide.execute(
+        { summary: "probe", state: "hello", questions: [{ id: "probe", type: "noul", instructions: "ok?" }] },
+        { sessionID: "ses_retry", signal: AbortSignal.timeout(10_000) },
+      )
+      expect(JSON.parse(result.content).answers.probe.noul).toBe(0.73)
+      expect(hostCalls).toBe(3)
+    } finally {
+      host.restoreFetch()
+    }
+  })
+
+  test("a non-transient host failure is not retried", async () => {
+    let hostCalls = 0
+    const host = await boot("vercel/s1-fast-payment", async () => {
+      hostCalls += 1
+      throw new Error("decision: 402 - payment required")
+    })
+    try {
+      let thrown = ""
+      try {
+        await host.decide.execute(
+          { summary: "probe", state: "hello", questions: [{ id: "probe", type: "noul", instructions: "ok?" }] },
+          { sessionID: "ses_payment", signal: AbortSignal.timeout(10_000) },
+        )
+      } catch (err: any) {
+        thrown = String(err?.message ?? err)
+      }
+      expect(thrown).toContain("payment required")
+      expect(hostCalls).toBe(1)
+    } finally {
+      host.restoreFetch()
+    }
+  })
 })

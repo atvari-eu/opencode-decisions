@@ -1216,22 +1216,33 @@ async function hostJudge(
     throw new HostDecisionApiShapeError(String((err as Error)?.message ?? err))
   }
   let result: any
-  try {
-    result = await withSignal(
-      HOST_DECISIONS({
-        model: { providerID: target.providerID, id: target.id },
-        input,
-        questions: hostQuestions,
-      }),
-      signal,
-    )
-  } catch (err) {
-    const message = hostErrorText(err)
-    if (/credentials are unavailable/i.test(message)) {
-      throw new Error(`decision: no credential - ${message}`)
+  for (let attempt = 0; ; attempt++) {
+    try {
+      result = await withSignal(
+        HOST_DECISIONS({
+          model: { providerID: target.providerID, id: target.id },
+          input,
+          questions: hostQuestions,
+        }),
+        signal,
+      )
+      break
+    } catch (err) {
+      const message = hostErrorText(err)
+      if (/credentials are unavailable/i.test(message)) {
+        throw new Error(`decision: no credential - ${message}`)
+      }
+      if (isHostShapeError(err)) throw new HostDecisionApiShapeError(message)
+      // The host model registry can be cold during startup/config reload while
+      // the configured decision endpoint is already healthy. Retry briefly
+      // instead of failing closed with a false model-not-found fault.
+      if (/ModelNotFound|Model not found/i.test(message) && attempt < 14) {
+        if (signal?.aborted) throw new Error("decision: aborted")
+        await new Promise((resolve) => setTimeout(resolve, 200))
+        continue
+      }
+      throw new Error(message)
     }
-    if (isHostShapeError(err)) throw new HostDecisionApiShapeError(message)
-    throw new Error(message)
   }
   if (signal?.aborted) throw new Error("decision: aborted")
   if (!result || !Array.isArray(result.answers)) {
@@ -2286,6 +2297,7 @@ async function pingDeploy(
 
 async function checkDeployState(
   requestedModel?: string,
+  duringSetup = false,
 ): Promise<
   { ok: true; fingerprint: string } | { ok: false; fingerprint: string; fault: DeploymentFault & { fingerprint: string } }
 > {
@@ -2295,7 +2307,11 @@ async function checkDeployState(
   // Once the host API is ready, it is the route judged calls take for any
   // non-long-context model, endpoint or not. Verify on that same transport so
   // a speculative registry /systemone URL cannot fault a host-served model.
-  if (HOST_DECISIONS !== undefined && HOST_DECISIONS_READY) {
+  // Setup runs before this plugin's readiness is published (concurrent setups
+  // share module state too): the host handler awaits that readiness, so a
+  // setup-time host check races it and reports false ModelNotFound faults.
+  // Verify on the direct route when one exists; host-only models defer.
+  if (!duringSetup && HOST_DECISIONS !== undefined && HOST_DECISIONS_READY) {
     // During setup the handler waits for plugin readiness; that optimistic
     // verdict is deferred below and re-checked on the first judged call.
     try {
@@ -2741,7 +2757,7 @@ export default Plugin.define({
     // it as a toast), and per-call faults surface "[decision-error]" rows on
     // every failed call via the standard call-site catch paths.
     await resolveDeploymentEndpoint(ctx)
-    const deployCheck = await checkDeployState()
+    const deployCheck = await checkDeployState(undefined, true)
     DEPLOY_FINGERPRINT = deployCheck.fingerprint
     // A host-only model cannot be verified from setup (the host API waits for
     // readiness). Do not cache that optimistic "ok": the first judged call
@@ -2749,7 +2765,9 @@ export default Plugin.define({
     // While the host API is not yet ready it may still serve this model at the
     // first judged call, so a direct ping failure is not authoritative yet.
     const hostCheckPending = !HOST_DECISIONS_READY && HOST_DECISIONS !== undefined
-    const primaryPending = hostCheckPending && (!deployCheck.ok || !targetFor(resolveModel()).endpoint)
+    const primaryPending =
+      (hostCheckPending && (!deployCheck.ok || !targetFor(resolveModel()).endpoint)) ||
+      (!deployCheck.ok && deployCheck.fault.kind === "no-endpoint")
     if (primaryPending) {
       // A verdict cached by an earlier setup must not outlive the deferred check.
       DEPLOY_VERDICTS.delete(deployCheck.fingerprint)
@@ -2776,7 +2794,7 @@ export default Plugin.define({
     const fallbackHealth: Array<{ model: string; ok: boolean }> = []
     if (!deploymentWideFault) {
       for (const model of OPTIONS_FALLBACKS) {
-        const check = await checkDeployState(model)
+        const check = await checkDeployState(model, true)
         const fallbackPending = hostCheckPending && (!check.ok || !targetFor(model).endpoint)
         if (fallbackPending) DEPLOY_VERDICTS.delete(check.fingerprint)
         else {
